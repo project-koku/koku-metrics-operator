@@ -15,6 +15,41 @@ const pvcVolumenameJoinRHS = `max by(namespace, persistentvolumeclaim, volumenam
 	`label_replace(kube_persistentvolume_status_phase{phase='Bound'}, "volumename", "$1", "persistentvolume", "(.+)")` +
 	`)`
 
+// OpenStack (RHOSO) ceilometer label names, as attached by the ceilometer compute pollsters.
+// They are kept here so they can be adjusted in one place.
+const (
+	ospLabelInstanceID   = "resource"      // nova instance UUID
+	ospLabelInstanceName = "resource_name" // "<display name>:instance-<uuid>" (suffix stripped in osp:instance_info)
+	ospLabelProjectID    = "project"       // keystone project ID
+	ospLabelProjectName  = "project_name"  // keystone project name (only when identity name discovery is enabled)
+	ospLabelUserID       = "user"          // keystone user ID
+	ospLabelUserName     = "user_name"     // keystone user name (only when identity name discovery is enabled)
+	ospLabelFlavor       = "flavor_name"   // flavor name
+	// The compute host is exported as fqdn on RHOSO and as publisher by the devstack ceilometer exporter.
+	ospLabelHostFQDN      = "fqdn"
+	ospLabelHostPublisher = "publisher"
+)
+
+const (
+	// Only the compute pollster series are used. They are sampled continuously while the instance runs and
+	// carry the flavor. Ceilometer also exports sparse notification-driven series for the same instances
+	// (without flavor_name); counting those would add stale uptime, so they are filtered out.
+	ospPollsterMatchers = ospLabelInstanceID + "!='', " + ospLabelFlavor + "!=''"
+	ospInstanceSelector = "{" + ospPollsterMatchers + "}"
+	// The exporter briefly drops all series at every polling cycle (~75-90s), which Prometheus marks as stale.
+	// Gauges are read through last_over_time over this window so those gaps do not reduce uptime or usage.
+	ospGapWindow = "[2m]"
+	// metrics used to discover instances; disk_root_size is also reported while an instance is stopped.
+	ospInfoMetrics  = "ceilometer_vcpus|ceilometer_memory|ceilometer_disk_root_size"
+	ospInfoSelector = "{__name__=~'" + ospInfoMetrics + "', " + ospPollsterMatchers + "}"
+	// root and ephemeral disks are separate meters; both are summed into the VM disk allocation.
+	ospDiskMetrics  = "ceilometer_disk_root_size|ceilometer_disk_ephemeral_size"
+	ospDiskSelector = "{__name__=~'" + ospDiskMetrics + "', " + ospPollsterMatchers + "}"
+	ospInfoLabels   = ospLabelInstanceID + ", " + ospLabelInstanceName + ", " + ospLabelProjectID + ", " + ospLabelProjectName + ", " +
+		ospLabelUserID + ", " + ospLabelUserName + ", " + ospLabelFlavor + ", " + ospLabelHostFQDN + ", " + ospLabelHostPublisher
+	ospTagLabels = ospLabelInstanceID + ", " + ospLabelProjectID + ", " + ospLabelUserID + ", " + ospLabelFlavor
+)
+
 var (
 	QueryMap = map[string]string{
 		"cost:node_allocatable_cpu_cores":    "kube_node_status_allocatable{resource='cpu'} * on(node) group_left(provider_id) max by (node, provider_id) (kube_node_info) ",
@@ -36,6 +71,35 @@ var (
 		"cost:pod_request_memory_bytes": "sum by (pod, namespace, node) (kube_pod_container_resource_requests{pod!='', namespace!='', node!='', resource='memory'} * on(pod, namespace) group_left max by (pod, namespace) (kube_pod_status_phase{phase='Running'}))",
 		"cost:pod_usage_memory_bytes":   "sum by (pod, namespace, node) (container_memory_usage_bytes{container!='', container!='POD', pod!='', namespace!='', node!=''})",
 		"cost:pod_labels":               "kube_pod_labels{namespace!='',pod!=''} * on(pod, namespace) group_left max by (pod, namespace) (kube_pod_status_phase{phase='Running'})",
+
+		// openstack (ceilometer) instance metrics queries, reported in the openstack instance usage report
+		// compute_host prefers fqdn (RHOSO) and falls back to publisher (devstack);
+		// instance_name drops the ":instance-<id>" suffix ceilometer appends to the display name.
+		// compute_host prefers fqdn (RHOSO) and falls back to publisher (devstack); project_display prefers the
+		// project name and falls back to its id; instance_name drops the ":instance-<id>" suffix ceilometer appends.
+		"osp:instance_info": "label_replace(label_replace(label_replace(label_replace(label_replace(group by (" + ospInfoLabels + ") (last_over_time(" + ospInfoSelector + ospGapWindow + ")), " +
+			"\"compute_host\", \"$1\", \"" + ospLabelHostFQDN + "\", \"(.+)\"), " +
+			"\"compute_host\", \"$1\", \"" + ospLabelHostPublisher + "\", \"(.+)\"), " +
+			"\"" + ospLabelInstanceName + "\", \"$1\", \"" + ospLabelInstanceName + "\", \"(.+):instance-[^:]+\"), " +
+			"\"project_display\", \"$1\", \"" + ospLabelProjectID + "\", \"(.+)\"), " +
+			"\"project_display\", \"$1\", \"" + ospLabelProjectName + "\", \"(.+)\")",
+		"osp:instance_uptime": "group by (" + ospLabelInstanceID + ") (last_over_time(ceilometer_vcpus" + ospInstanceSelector + ospGapWindow + "))",
+		"osp:instance_vcpus":  "max by (" + ospLabelInstanceID + ") (last_over_time(ceilometer_vcpus" + ospInstanceSelector + ospGapWindow + "))",
+		// ceilometer_cpu is cumulative CPU time in nanoseconds. A 10m window tolerates the default
+		// ceilometer polling interval (300s) so the rate does not drop to zero between polls.
+		"osp:instance_cpu_usage":            "sum by (" + ospLabelInstanceID + ") (rate(ceilometer_cpu" + ospInstanceSelector + "[10m])) / 1e9",
+		"osp:instance_memory_bytes":         "max by (" + ospLabelInstanceID + ") (last_over_time(ceilometer_memory" + ospInstanceSelector + ospGapWindow + ")) * 1048576",
+		"osp:instance_memory_usage_bytes":   "max by (" + ospLabelInstanceID + ") (last_over_time(ceilometer_memory_usage" + ospInstanceSelector + ospGapWindow + ")) * 1048576",
+		"osp:instance_root_disk_bytes":      "max by (" + ospLabelInstanceID + ") (last_over_time(ceilometer_disk_root_size" + ospInstanceSelector + ospGapWindow + ")) * 1073741824",
+		"osp:instance_ephemeral_disk_bytes": "max by (" + ospLabelInstanceID + ") (last_over_time(ceilometer_disk_ephemeral_size" + ospInstanceSelector + ospGapWindow + ")) * 1073741824",
+		// combined root + ephemeral disk, with a device label for the VM report
+		"osp:vm_disk_allocated_size_bytes": "label_replace(sum by (" + ospLabelInstanceID + ") (last_over_time(" + ospDiskSelector + ospGapWindow + ")) * 1073741824, " +
+			"\"device\", \"local\", \"\", \"\")",
+		"osp:instance_labels": "label_replace(label_replace(label_replace(" +
+			"group by (" + ospTagLabels + ") (last_over_time(" + ospInfoSelector + ospGapWindow + ")), " +
+			"\"label_project_id\", \"$1\", \"" + ospLabelProjectID + "\", \"(.*)\"), " +
+			"\"label_user_id\", \"$1\", \"" + ospLabelUserID + "\", \"(.*)\"), " +
+			"\"label_flavor\", \"$1\", \"" + ospLabelFlavor + "\", \"(.*)\")",
 
 		// virtual machine metrics queries
 		"cost:vm_cpu_limit_cores":           "sum by (name, namespace) (kubevirt_vm_resource_limits{name!='', namespace!='', resource='cpu'}) * on (name, namespace) group_left max by (name, namespace) (kubevirt_vmi_info{phase='running'})",
@@ -472,6 +536,224 @@ var (
 			},
 			MetricKeyRegex: regexFields{"vm_labels": "label_*"},
 			RowKey:         []model.LabelName{"name", "namespace"},
+		},
+	}
+	// openstackInstanceQueries collect ceilometer instance metrics for the openstack instance usage report.
+	// Rows are keyed by instance UUID.
+	openstackInstanceQueries = &querys{
+		query{
+			Name:        "osp_instance_info",
+			QueryString: QueryMap["osp:instance_info"],
+			MetricKey: staticFields{
+				"instance_id":   ospLabelInstanceID,
+				"instance_name": ospLabelInstanceName,
+				"project_id":    ospLabelProjectID,
+				"project_name":  ospLabelProjectName,
+				"user_id":       ospLabelUserID,
+				"user_name":     ospLabelUserName,
+				"flavor_name":   ospLabelFlavor,
+				"compute_host":  "compute_host",
+			},
+			RowKey: ospRowKey,
+		},
+		query{
+			Name:        "osp_instance_uptime",
+			QueryString: QueryMap["osp:instance_uptime"],
+			QueryValue: &saveQueryValue{
+				Method:          "sum",
+				TransformedName: "instance_uptime_seconds",
+			},
+			RowKey: ospRowKey,
+		},
+		query{
+			Name:        "osp_instance_vcpus",
+			QueryString: QueryMap["osp:instance_vcpus"],
+			QueryValue: &saveQueryValue{
+				ValName:         "vcpus",
+				Method:          "max",
+				TransformedName: "vcpu_seconds",
+			},
+			RowKey: ospRowKey,
+		},
+		query{
+			Name:        "osp_instance_cpu_usage",
+			QueryString: QueryMap["osp:instance_cpu_usage"],
+			QueryValue: &saveQueryValue{
+				ValName:         "cpu_usage_cores",
+				Method:          "sum",
+				TransformedName: "cpu_usage_seconds",
+			},
+			RowKey: ospRowKey,
+		},
+		query{
+			Name:        "osp_instance_memory",
+			QueryString: QueryMap["osp:instance_memory_bytes"],
+			QueryValue: &saveQueryValue{
+				ValName:         "memory_bytes",
+				Method:          "max",
+				TransformedName: "memory_byte_seconds",
+			},
+			RowKey: ospRowKey,
+		},
+		query{
+			Name:        "osp_instance_memory_usage",
+			QueryString: QueryMap["osp:instance_memory_usage_bytes"],
+			QueryValue: &saveQueryValue{
+				ValName:         "memory_usage_bytes",
+				Method:          "sum",
+				TransformedName: "memory_usage_byte_seconds",
+			},
+			RowKey: ospRowKey,
+		},
+		query{
+			Name:        "osp_instance_root_disk",
+			QueryString: QueryMap["osp:instance_root_disk_bytes"],
+			QueryValue: &saveQueryValue{
+				ValName:         "root_disk_bytes",
+				Method:          "max",
+				TransformedName: "root_disk_byte_seconds",
+			},
+			RowKey: ospRowKey,
+		},
+		query{
+			Name:        "osp_instance_ephemeral_disk",
+			QueryString: QueryMap["osp:instance_ephemeral_disk_bytes"],
+			QueryValue: &saveQueryValue{
+				ValName:         "ephemeral_disk_bytes",
+				Method:          "max",
+				TransformedName: "ephemeral_disk_byte_seconds",
+			},
+			RowKey: ospRowKey,
+		},
+		query{
+			Name:           "osp_instance_labels",
+			QueryString:    QueryMap["osp:instance_labels"],
+			MetricKeyRegex: regexFields{"instance_labels": "^label_"},
+			RowKey:         ospRowKey,
+		},
+	}
+	// openstackVMQueries map the ceilometer instance metrics onto the VM report schema (vmRow), which cost
+	// management uses for VM cost models (vm_cost_per_hour, vm_core_cost_per_hour). Rows are keyed by instance UUID.
+	openstackVMQueries = &querys{
+		query{
+			Name:        "osp_vm_info",
+			QueryString: QueryMap["osp:instance_info"],
+			MetricKey: staticFields{
+				"name":          ospLabelInstanceName,
+				"namespace":     "project_display",
+				"instance_type": ospLabelFlavor,
+				"node":          "compute_host",
+				"resource_id":   ospLabelInstanceID,
+			},
+			RowKey: ospRowKey,
+		},
+		query{
+			Name:        "osp_vm_uptime",
+			QueryString: QueryMap["osp:instance_uptime"],
+			QueryValue: &saveQueryValue{
+				Method:          "sum",
+				TransformedName: "vm_uptime_total_seconds",
+			},
+			RowKey: ospRowKey,
+		},
+		query{
+			Name:        "osp_vm_cpu_limit_cores",
+			QueryString: QueryMap["osp:instance_vcpus"],
+			QueryValue: &saveQueryValue{
+				ValName:         "vm_cpu_limit_cores",
+				Method:          "max",
+				TransformedName: "vm_cpu_limit_core_seconds",
+			},
+			RowKey: ospRowKey,
+		},
+		query{
+			Name:        "osp_vm_cpu_request_cores",
+			QueryString: QueryMap["osp:instance_vcpus"],
+			QueryValue: &saveQueryValue{
+				ValName:         "vm_cpu_request_cores",
+				Method:          "max",
+				TransformedName: "vm_cpu_request_core_seconds",
+			},
+			RowKey: ospRowKey,
+		},
+		query{
+			Name:        "osp_vm_cpu_request_sockets",
+			QueryString: QueryMap["osp:instance_vcpus"],
+			QueryValue: &saveQueryValue{
+				ValName:         "vm_cpu_request_sockets",
+				Method:          "max",
+				TransformedName: "vm_cpu_request_socket_seconds",
+			},
+			RowKey: ospRowKey,
+		},
+		query{
+			Name:        "osp_vm_cpu_request_threads",
+			QueryString: QueryMap["osp:instance_vcpus"],
+			QueryValue: &saveQueryValue{
+				ValName:         "vm_cpu_request_threads",
+				Method:          "max",
+				TransformedName: "vm_cpu_request_thread_seconds",
+			},
+			RowKey: ospRowKey,
+		},
+		query{
+			Name:        "osp_vm_cpu_usage",
+			QueryString: QueryMap["osp:instance_cpu_usage"],
+			QueryValue: &saveQueryValue{
+				ValName:         "vm_cpu_usage",
+				Method:          "sum",
+				TransformedName: "vm_cpu_usage_total_seconds",
+			},
+			RowKey: ospRowKey,
+		},
+		query{
+			Name:        "osp_vm_memory_limit_bytes",
+			QueryString: QueryMap["osp:instance_memory_bytes"],
+			QueryValue: &saveQueryValue{
+				ValName:         "vm_memory_limit_bytes",
+				Method:          "max",
+				TransformedName: "vm_memory_limit_byte_seconds",
+			},
+			RowKey: ospRowKey,
+		},
+		query{
+			Name:        "osp_vm_memory_request_bytes",
+			QueryString: QueryMap["osp:instance_memory_bytes"],
+			QueryValue: &saveQueryValue{
+				ValName:         "vm_memory_request_bytes",
+				Method:          "max",
+				TransformedName: "vm_memory_request_byte_seconds",
+			},
+			RowKey: ospRowKey,
+		},
+		query{
+			Name:        "osp_vm_memory_usage_bytes",
+			QueryString: QueryMap["osp:instance_memory_usage_bytes"],
+			QueryValue: &saveQueryValue{
+				ValName:         "vm_memory_usage_bytes",
+				Method:          "max",
+				TransformedName: "vm_memory_usage_byte_seconds",
+			},
+			RowKey: ospRowKey,
+		},
+		query{
+			Name:        "osp_vm_disk_allocated_size",
+			QueryString: QueryMap["osp:vm_disk_allocated_size_bytes"],
+			MetricKey: staticFields{
+				"device": "device",
+			},
+			QueryValue: &saveQueryValue{
+				ValName:         "vm_disk_allocated_size_bytes",
+				Method:          "max",
+				TransformedName: "vm_disk_allocated_size_byte_seconds",
+			},
+			RowKey: ospRowKey,
+		},
+		query{
+			Name:           "osp_vm_labels",
+			QueryString:    QueryMap["osp:instance_labels"],
+			MetricKeyRegex: regexFields{"vm_labels": "^label_"},
+			RowKey:         ospRowKey,
 		},
 	}
 	namespaceQueries = &querys{
@@ -1130,6 +1412,8 @@ type query struct {
 	QueryValue     *saveQueryValue
 	RowKey         []model.LabelName
 }
+
+var ospRowKey = []model.LabelName{ospLabelInstanceID}
 
 type staticFields map[string]model.LabelName
 

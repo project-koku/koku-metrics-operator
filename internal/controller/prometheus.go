@@ -30,6 +30,8 @@ var (
 	promConnSetter collector.PrometheusConnectionSetter    = collector.SetPrometheusConnection
 	promConnTester collector.PrometheusConnectionTester    = collector.TestPrometheusConnection
 
+	ospPromCfgSetter collector.OpenStackPrometheusConfigurationSetter = collector.SetOpenStackPrometheusConfig
+
 	retryTracker map[time.Time]int = make(map[time.Time]int)
 )
 
@@ -132,6 +134,66 @@ func getPromCollector(r *MetricsConfigReconciler, cr *metricscfgv1beta1.MetricsC
 	return r.promCollector.GetPromConn(cr, promCfgSetter, promConnSetter, promConnTester)
 }
 
+// getOpenStackCA reads the PEM CA bundle referenced by the OpenStack prometheus spec, if any.
+func getOpenStackCA(ctx context.Context, r *MetricsConfigReconciler, spec *metricscfgv1beta1.OpenStackPrometheusSpec) (string, error) {
+	ref := spec.CASecretRef
+	if ref == nil {
+		return "", nil
+	}
+	namespace := ref.Namespace
+	if namespace == "" {
+		namespace = r.Namespace
+	}
+	key := ref.Key
+	if key == "" {
+		key = "ca.crt"
+	}
+	secret := &corev1.Secret{}
+	// The CA Secret usually lives in the OpenStack namespace, which the namespace-scoped cache does not watch,
+	// so read it directly when an uncached reader is available.
+	reader := r.apiReader
+	if reader == nil {
+		reader = r.Client
+	}
+	if err := reader.Get(ctx, types.NamespacedName{Namespace: namespace, Name: ref.Name}, secret); err != nil {
+		return "", fmt.Errorf("failed to get openstack prometheus CA secret %s/%s: %w", namespace, ref.Name, err)
+	}
+	ca, ok := secret.Data[key]
+	if !ok || len(ca) == 0 {
+		return "", fmt.Errorf("openstack prometheus CA secret %s/%s has no key %q", namespace, ref.Name, key)
+	}
+	return string(ca), nil
+}
+
+// getOpenStackPromCollector configures the optional OpenStack telemetry prometheus collector.
+// When the CR does not configure it, the collector is cleared and no OpenStack report is generated.
+func getOpenStackPromCollector(ctx context.Context, r *MetricsConfigReconciler, cr *metricscfgv1beta1.MetricsConfig) error {
+	spec := cr.Spec.OpenStackPrometheusConfig
+	if spec == nil {
+		r.ospCollector = nil
+		cr.Status.OpenStackPrometheus = nil
+		return nil
+	}
+
+	if r.ospCollector == nil {
+		r.ospCollector = collector.NewPromCollector(r.SecretPath)
+	}
+	r.ospCollector.TimeSeries = nil
+	r.ospCollector.ContextTimeout = r.promCollector.ContextTimeout
+
+	caPEM, err := getOpenStackCA(ctx, r, spec)
+	if err != nil {
+		if cr.Status.OpenStackPrometheus == nil {
+			cr.Status.OpenStackPrometheus = &metricscfgv1beta1.OpenStackPrometheusStatus{}
+		}
+		cr.Status.OpenStackPrometheus.PrometheusConfigured = false
+		cr.Status.OpenStackPrometheus.ConfigError = err.Error()
+		return err
+	}
+
+	return r.ospCollector.GetOpenStackPromConn(cr, caPEM, ospPromCfgSetter, promConnSetter, promConnTester)
+}
+
 func isQueryNeeded(start time.Time) bool {
 	retryCount, ok := retryTracker[start]
 	if !ok {
@@ -174,7 +236,7 @@ func collectPromStats(r *MetricsConfigReconciler, cr *metricscfgv1beta1.MetricsC
 	}
 
 	log.Info("generating reports for range", "start", formattedStart, "end", formattedEnd)
-	if err := collector.GenerateReports(cr, dirCfg, r.promCollector); err != nil {
+	if err := collector.GenerateReports(cr, dirCfg, r.promCollector, r.ospCollector); err != nil {
 		cr.Status.Reports.DataCollected = false
 		if errors.Is(err, collector.ErrNoData) {
 			cr.Status.Prometheus.LastQuerySuccessTime = t
