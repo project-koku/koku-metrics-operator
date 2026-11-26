@@ -70,6 +70,8 @@ type PrometheusConfig struct {
 	BearerToken config.Secret
 	// CAFile is the ca file
 	CAFile string
+	// CA is an inline PEM encoded CA bundle. Takes precedence over CAFile when set.
+	CA string
 	// SkipTLS skips cert verification
 	SkipTLS bool
 }
@@ -158,7 +160,12 @@ func SetPrometheusConnection(c *PrometheusCollector) error {
 	cfg := c.PromCfg
 	promconf := config.HTTPClientConfig{
 		BearerToken: cfg.BearerToken,
-		TLSConfig:   config.TLSConfig{CAFile: cfg.CAFile, InsecureSkipVerify: cfg.SkipTLS},
+		TLSConfig:   config.TLSConfig{InsecureSkipVerify: cfg.SkipTLS},
+	}
+	if cfg.CA != "" {
+		promconf.TLSConfig.CA = cfg.CA
+	} else {
+		promconf.TLSConfig.CAFile = cfg.CAFile
 	}
 	roundTripper, err := config.NewRoundTripperFromConfig(promconf, "promconf")
 	if err != nil {
@@ -197,6 +204,10 @@ type PrometheusCollector struct {
 	ContextTimeout time.Duration
 
 	serviceaccountPath string
+
+	// lastOpenStackSpec caches the last OpenStack Prometheus spec (and CA) used to configure this collector.
+	lastOpenStackSpec *metricscfgv1beta1.OpenStackPrometheusSpec
+	lastOpenStackCA   string
 }
 
 func NewPromCollector(saPath string) *PrometheusCollector {
@@ -350,4 +361,107 @@ func (c *PrometheusCollector) getVectorQuerySimple(q query, ts time.Time) (model
 		return vector, fmt.Errorf("expected a vector in response to query, got a %v", queryResult.Type())
 	}
 	return vector, nil
+}
+
+// IsAllowedOpenStackPromAddress reports whether address is an https URL for an
+// in-cluster Service (*.svc or *.svc.cluster.local).
+func IsAllowedOpenStackPromAddress(address string) bool {
+	u, err := url.Parse(address)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	if !strings.EqualFold(u.Scheme, "https") {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	return strings.HasSuffix(host, ".svc") || strings.HasSuffix(host, ".svc.cluster.local")
+}
+
+// OpenStackPrometheusConfigurationSetter configures a collector for the OpenStack telemetry Prometheus.
+type OpenStackPrometheusConfigurationSetter func(spec *metricscfgv1beta1.OpenStackPrometheusSpec, caPEM string, c *PrometheusCollector) error
+
+// SetOpenStackPrometheusConfig validates spec and configures c to query the OpenStack telemetry Prometheus.
+// No bearer token is ever attached to this connection.
+func SetOpenStackPrometheusConfig(spec *metricscfgv1beta1.OpenStackPrometheusSpec, caPEM string, c *PrometheusCollector) error {
+	if !IsAllowedOpenStackPromAddress(spec.SvcAddress) {
+		return fmt.Errorf("openstack service_address must be an https in-cluster service URL (*.svc or *.svc.cluster.local); got %q", spec.SvcAddress)
+	}
+	skipTLS := spec.SkipTLSVerification != nil && *spec.SkipTLSVerification
+	c.PromCfg = &PrometheusConfig{
+		Address: spec.SvcAddress,
+		CA:      caPEM,
+		SkipTLS: skipTLS,
+	}
+	return nil
+}
+
+func openStackStatusHelper(cr *metricscfgv1beta1.MetricsConfig, status int, err error) {
+	if cr.Status.OpenStackPrometheus == nil {
+		cr.Status.OpenStackPrometheus = &metricscfgv1beta1.OpenStackPrometheusStatus{}
+	}
+	st := cr.Status.OpenStackPrometheus
+	switch status {
+	case statusConfiguration:
+		st.PrometheusConfigured = err == nil
+		st.ConfigError = ""
+		if err != nil {
+			st.ConfigError = fmt.Sprintf("%v", err)
+		}
+	case statusConnection:
+		st.PrometheusConnected = err == nil
+		st.ConnectionError = ""
+		if err != nil {
+			st.ConnectionError = fmt.Sprintf("%v", err)
+		}
+	}
+}
+
+// GetOpenStackPromConn configures, connects and tests the OpenStack telemetry Prometheus connection.
+// Change detection is kept on the collector itself so it is independent of the primary connection.
+func (c *PrometheusCollector) GetOpenStackPromConn(
+	cr *metricscfgv1beta1.MetricsConfig,
+	caPEM string,
+	pcfgs OpenStackPrometheusConfigurationSetter,
+	pcs PrometheusConnectionSetter,
+	pct PrometheusConnectionTester,
+) error {
+	log := log.WithName("GetOpenStackPromConn")
+	spec := cr.Spec.OpenStackPrometheusConfig
+	if spec == nil {
+		return fmt.Errorf("openstack prometheus is not configured")
+	}
+
+	updated := c.lastOpenStackSpec == nil || !reflect.DeepEqual(*c.lastOpenStackSpec, *spec) || c.lastOpenStackCA != caPEM
+	c.lastOpenStackSpec = spec.DeepCopy()
+	c.lastOpenStackCA = caPEM
+
+	st := cr.Status.OpenStackPrometheus
+	if updated || c.PromCfg == nil || st == nil || !st.PrometheusConfigured {
+		log.Info("getting openstack prometheus configuration")
+		err := pcfgs(spec, caPEM, c)
+		openStackStatusHelper(cr, statusConfiguration, err)
+		if err != nil {
+			return fmt.Errorf("cannot get openstack prometheus configuration: %v", err)
+		}
+		cr.Status.OpenStackPrometheus.SvcAddress = spec.SvcAddress
+		cr.Status.OpenStackPrometheus.CloudID = spec.CloudID
+	}
+
+	if updated || c.PromConn == nil || !cr.Status.OpenStackPrometheus.PrometheusConnected {
+		log.Info("getting openstack prometheus connection")
+		err := pcs(c)
+		openStackStatusHelper(cr, statusConfiguration, err)
+		if err != nil {
+			return err
+		}
+	}
+
+	log.Info("testing the ability to query openstack prometheus")
+	err := pct(c)
+	openStackStatusHelper(cr, statusConnection, err)
+	if err != nil {
+		return fmt.Errorf("openstack prometheus test query failed: %v", err)
+	}
+	log.Info("openstack prometheus test query succeeded")
+	return nil
 }

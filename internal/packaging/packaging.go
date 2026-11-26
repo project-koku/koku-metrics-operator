@@ -70,6 +70,9 @@ var (
 	// ErrNoReports a "no reports" Error type
 	ErrNoReports = errors.New("reports not found")
 
+	// openstackFileMarker identifies OpenStack report files, which are packaged in their own payload.
+	openstackFileMarker = "cm-openstack-"
+
 	// Set boolean on whether community or certified
 	isCertified bool = false
 
@@ -99,10 +102,14 @@ type manifestInfo struct {
 	manifest Manifest
 	filename string
 }
+
+// fileTracker groups the staged CSV files. costfiles, rosfiles and allfiles (cost + ros) belong to the
+// OpenShift payload; ospfiles are OpenStack reports that go into a separate payload.
 type fileTracker struct {
 	costfiles map[int]string
 	rosfiles  map[int]string
 	allfiles  map[int]string
+	ospfiles  map[int]string
 }
 
 func newFileTracker() fileTracker {
@@ -110,6 +117,7 @@ func newFileTracker() fileTracker {
 		costfiles: make(map[int]string, 4),
 		rosfiles:  make(map[int]string, 1),
 		allfiles:  make(map[int]string, 5),
+		ospfiles:  make(map[int]string, 1),
 	}
 }
 
@@ -169,6 +177,10 @@ func (p *FilePackager) buildLocalCSVFileList(fileList []os.FileInfo, stagingDire
 			continue
 		}
 		csvFilePath := filepath.Join(stagingDirectory, file.Name())
+		if strings.Contains(file.Name(), openstackFileMarker) {
+			tracker.ospfiles[idx] = csvFilePath
+			continue
+		}
 		if strings.Contains(file.Name(), "ros-openshift") {
 			tracker.rosfiles[idx] = csvFilePath
 		} else {
@@ -179,35 +191,69 @@ func (p *FilePackager) buildLocalCSVFileList(fileList []os.FileInfo, stagingDire
 	return tracker
 }
 
-func (p *FilePackager) getManifest(archiveFiles fileTracker, filePath string, cr *metricscfgv1beta1.MetricsConfig) {
-	// setup the manifest
+func (p *FilePackager) uploadNames(files map[int]string) []string {
+	var names []string
+	for idx, f := range files {
+		names = append(names, p.createCSVUploadName(f, idx))
+	}
+	return names
+}
+
+func (p *FilePackager) newManifest(uid, clusterID string, files, rosFiles map[int]string, start, end time.Time, filename string, cr *metricscfgv1beta1.MetricsConfig) manifestInfo {
 	manifestDate := metav1.Now()
-	var costFiles []string
-	for idx, costFile := range archiveFiles.costfiles {
-		uploadName := p.createCSVUploadName(costFile, idx)
-		costFiles = append(costFiles, uploadName)
-	}
-	var rosFiles []string
-	for idx, rosFile := range archiveFiles.rosfiles {
-		uploadName := p.createCSVUploadName(rosFile, idx)
-		rosFiles = append(rosFiles, uploadName)
-	}
-	p.manifest = manifestInfo{
+	return manifestInfo{
 		manifest: manifest{
-			UUID:         p.uid,
-			ClusterID:    cr.Status.ClusterID,
+			UUID:         uid,
+			ClusterID:    clusterID,
 			Version:      cr.Status.OperatorCommit,
 			Date:         manifestDate.UTC(),
-			Files:        costFiles,
-			ROSFiles:     rosFiles,
-			Start:        p.start.UTC(),
-			End:          p.end.UTC(),
+			Files:        p.uploadNames(files),
+			ROSFiles:     p.uploadNames(rosFiles),
+			Start:        start.UTC(),
+			End:          end.UTC(),
 			Certified:    isCertified,
 			CRStatus:     cr.Status,
 			DailyReports: true,
 		},
-		filename: filepath.Join(filePath, "manifest.json"),
+		filename: filename,
 	}
+}
+
+// getManifest sets up the OpenShift payload manifest.
+func (p *FilePackager) getManifest(archiveFiles fileTracker, filePath string, cr *metricscfgv1beta1.MetricsConfig) {
+	p.manifest = p.newManifest(p.uid, cr.Status.ClusterID, archiveFiles.costfiles, archiveFiles.rosfiles,
+		p.start, p.end, filepath.Join(filePath, "manifest.json"), cr)
+}
+
+// OpenStackCloudID returns the identifier used as cluster_id for OpenStack payloads.
+func OpenStackCloudID(cr *metricscfgv1beta1.MetricsConfig) string {
+	if cr.Spec.OpenStackPrometheusConfig != nil && cr.Spec.OpenStackPrometheusConfig.CloudID != "" {
+		return cr.Spec.OpenStackPrometheusConfig.CloudID
+	}
+	if cr.Status.OpenStackPrometheus != nil {
+		return cr.Status.OpenStackPrometheus.CloudID
+	}
+	return ""
+}
+
+// writePackage renders the manifest and writes the tarball(s) for one payload. When split is true,
+// each file goes into its own tarball (all sharing the same manifest).
+func (p *FilePackager) writePackage(m manifestInfo, filenameBase string, files map[int]string, split bool) error {
+	log.Info("rendering manifest", "manifest", m.filename)
+	if err := m.renderManifest(); err != nil {
+		return err
+	}
+	if split {
+		for idx, fileName := range files {
+			fileMap := map[int]string{idx: fileName}
+			tarFileName := filenameBase + "-" + strconv.Itoa(idx) + ".tar.gz"
+			if err := p.writeTarball(tarFileName, m.filename, fileMap); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return p.writeTarball(filenameBase+".tar.gz", m.filename, files)
 }
 
 func (p *FilePackager) addFileToTarWriter(uploadName, filePath string, tarWriter *tar.Writer) error {
@@ -326,38 +372,49 @@ func getIndex(array []string, val string) (int, error) {
 
 // getStartEnd grabs the start and end interval from the csvFile
 func (p *FilePackager) getStartEnd(filePath string) error {
+	start, end, err := readStartEnd(filePath)
+	if err != nil {
+		return err
+	}
+	p.start, p.end = start, end
+	return nil
+}
+
+// readStartEnd returns the first interval_start and the last interval_end of the csvFile.
+func readStartEnd(filePath string) (start, end time.Time, err error) {
 	csvFile, err := os.Open(filePath)
 	if err != nil {
-		return fmt.Errorf("getStartEnd: error opening file: %v", err)
+		return start, end, fmt.Errorf("getStartEnd: error opening file: %v", err)
 	}
+	defer csvFile.Close()
 	csvReader := csv.NewReader(csvFile)
 	csvHeader, err := csvReader.Read()
 	if err != nil {
-		return fmt.Errorf("getStartEnd: error reading file: %v", err)
+		return start, end, fmt.Errorf("getStartEnd: error reading file: %v", err)
 	}
 	startIndex, err := getIndex(csvHeader, "interval_start")
 	if err != nil {
-		return fmt.Errorf("getStartEnd: error getting the start index: %v", err)
+		return start, end, fmt.Errorf("getStartEnd: error getting the start index: %v", err)
 	}
 	endIndex, err := getIndex(csvHeader, "interval_end")
 	if err != nil {
-		return fmt.Errorf("getStartEnd: error getting the end index: %v", err)
+		return start, end, fmt.Errorf("getStartEnd: error getting the end index: %v", err)
 	}
 	// grab the first line to get the initial interval start
 	firstLine, err := csvReader.Read()
 	if err != nil {
-		return fmt.Errorf("getStartEnd: error reading file: %v", err)
+		return start, end, fmt.Errorf("getStartEnd: error reading file: %v", err)
 	}
 	startInterval := firstLine[startIndex]
-	p.start, _ = time.Parse("2006-01-02 15:04:05.999999999 -0700 MST", startInterval)
+	start, _ = time.Parse("2006-01-02 15:04:05.999999999 -0700 MST", startInterval)
 	// need to grab the last line in the file to get the last interval end
 	lastLine, err := getLastRow(csvReader, firstLine)
 	if err != nil {
-		return fmt.Errorf("getStartEnd: getLastRow: %v", err)
+		return start, end, fmt.Errorf("getStartEnd: getLastRow: %v", err)
 	}
 	endInterval := lastLine[endIndex]
-	p.end, _ = time.Parse("2006-01-02 15:04:05.999999999 -0700 MST", endInterval)
-	return nil
+	end, _ = time.Parse("2006-01-02 15:04:05.999999999 -0700 MST", endInterval)
+	return start, end, nil
 }
 
 func getLastRow(csvReader *csv.Reader, firstRow []string) ([]string, error) {
@@ -552,11 +609,24 @@ func (p *FilePackager) PackageReports(cr *metricscfgv1beta1.MetricsConfig) error
 	}
 	// get the start and end dates from the report
 	log.Info("getting the start and end intervals for the manifest")
+	var ospStart, ospEnd time.Time
 	for _, file := range filesToPackage {
 		absPath := filepath.Join(p.DirCfg.Staging.Path, file.Name())
 		if strings.Contains(file.Name(), "cm-openshift-pod") || (p.start.IsZero() && strings.Contains(file.Name(), "ros-openshift")) {
 			if err := p.getStartEnd(absPath); err != nil {
 				return fmt.Errorf("PackageReports: %v", err)
+			}
+		}
+		if strings.Contains(file.Name(), openstackFileMarker) {
+			start, end, err := readStartEnd(absPath)
+			if err != nil {
+				return fmt.Errorf("PackageReports: %v", err)
+			}
+			if ospStart.IsZero() || start.Before(ospStart) {
+				ospStart = start
+			}
+			if end.After(ospEnd) {
+				ospEnd = end
 			}
 		}
 	}
@@ -568,26 +638,27 @@ func (p *FilePackager) PackageReports(cr *metricscfgv1beta1.MetricsConfig) error
 		return fmt.Errorf("PackageReports: %v", err)
 	}
 	tracker := p.buildLocalCSVFileList(filesToPackage, p.DirCfg.Staging.Path)
-	p.getManifest(tracker, p.DirCfg.Staging.Path, cr)
-	log.Info("rendering manifest", "manifest", p.manifest.filename)
-	if err := p.manifest.renderManifest(); err != nil {
-		return fmt.Errorf("PackageReports: %v", err)
-	}
-
 	filenameBase := p.createdTimestamp + "-cost-mgmt"
 
-	if split {
-		for idx, fileName := range tracker.allfiles {
-			fileMap := map[int]string{idx: fileName}
-			tarFileName := filenameBase + "-" + strconv.Itoa(idx) + ".tar.gz"
-			if err := p.writeTarball(tarFileName, p.manifest.filename, fileMap); err != nil {
+	// OpenShift payload
+	if len(tracker.allfiles) > 0 {
+		p.getManifest(tracker, p.DirCfg.Staging.Path, cr)
+		if err := p.writePackage(p.manifest, filenameBase, tracker.allfiles, split); err != nil {
+			return fmt.Errorf("PackageReports: %v", err)
+		}
+	}
+
+	// OpenStack payload: separate manifest so cost management routes it to the OpenStack integration
+	if len(tracker.ospfiles) > 0 {
+		cloudID := OpenStackCloudID(cr)
+		if cloudID == "" {
+			log.Info("skipping openstack reports: no openstack cloud_id configured", "files", len(tracker.ospfiles))
+		} else {
+			ospManifest := p.newManifest(uuid.New().String(), cloudID, tracker.ospfiles, nil, ospStart, ospEnd,
+				filepath.Join(p.DirCfg.Staging.Path, "manifest-openstack.json"), cr)
+			if err := p.writePackage(ospManifest, filenameBase+"-openstack", tracker.ospfiles, split); err != nil {
 				return fmt.Errorf("PackageReports: %v", err)
 			}
-		}
-	} else {
-		tarFileName := filenameBase + ".tar.gz"
-		if err := p.writeTarball(tarFileName, p.manifest.filename, tracker.allfiles); err != nil {
-			return fmt.Errorf("PackageReports: %v", err)
 		}
 	}
 

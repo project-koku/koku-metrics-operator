@@ -55,6 +55,7 @@ var (
 	pullSecretAuthKey        = "cloud.openshift.com"
 	authSecretUserKey        = "username"
 	authSecretPasswordKey    = "password"
+	authSecretTokenKey       = "token"
 	authClientId             = "client_id"
 	authClientSecret         = "client_secret"
 
@@ -65,10 +66,14 @@ var (
 
 	dirCfg             *dirconfig.DirectoryConfig = new(dirconfig.DirectoryConfig)
 	sourceSpec         *metricscfgv1beta1.CloudDotRedHatSourceSpec
+	ospSourceSpec      *sources.SourceRequest
 	previousValidation *previousAuthValidation
 	authConfig         *crhchttp.AuthConfig
 
 	log = logr.Log.WithName("metricsconfig_controller")
+
+	// ospSourceGetOrCreate checks/creates the OpenStack integration; overridable in tests.
+	ospSourceGetOrCreate = sources.SourceGetOrCreateFor
 )
 
 // MetricsConfigReconciler reconciles a MetricsConfig object
@@ -82,6 +87,7 @@ type MetricsConfigReconciler struct {
 	apiReader             client.Reader
 	cvClientBuilder       cv.ClusterVersionBuilder
 	promCollector         *collector.PrometheusCollector
+	ospCollector          *collector.PrometheusCollector
 	initialDataCollection bool
 	SecretPath            string
 }
@@ -358,6 +364,35 @@ func GetAuthSecret(r *MetricsConfigReconciler, cr *metricscfgv1beta1.MetricsConf
 	return nil
 }
 
+// GetTokenSecret obtains a bearer token from the authentication secret in the current namespace.
+// Used for token authentication against a custom api_url, where the cluster pull-secret token must not be used.
+func GetTokenSecret(r *MetricsConfigReconciler, cr *metricscfgv1beta1.MetricsConfig, authConfig *crhchttp.AuthConfig, reqNamespace types.NamespacedName) error {
+	ctx := context.Background()
+	log := log.WithName("GetTokenSecret")
+
+	namespace := types.NamespacedName{
+		Namespace: reqNamespace.Namespace,
+		Name:      cr.Status.Authentication.AuthenticationSecretName}
+	secret := &corev1.Secret{}
+	if err := r.Get(ctx, namespace, secret); err != nil {
+		LogSecretAccessError(err, "token secret")
+		return err
+	}
+
+	keys := make(map[string]string)
+	for k, v := range secret.Data {
+		keys[strings.ToLower(k)] = string(v)
+	}
+	if len(keys[authSecretTokenKey]) <= 0 {
+		msg := fmt.Sprintf("secret not found with expected %s data", authSecretTokenKey)
+		log.Info(msg)
+		return fmt.Errorf("%s", msg)
+	}
+
+	authConfig.BearerTokenString = keys[authSecretTokenKey]
+	return nil
+}
+
 // GetServiceAccountSecret Obtain the client id and client secret from the service account data provided in the current namespace
 func (r *MetricsConfigReconciler) GetServiceAccountSecret(ctx context.Context, cr *metricscfgv1beta1.MetricsConfig, authConfig *crhchttp.AuthConfig, reqNamespace types.NamespacedName) error {
 	log := log.WithName("GetServiceAccountSecret")
@@ -438,27 +473,35 @@ func (r *MetricsConfigReconciler) setAuthentication(ctx context.Context, authCon
 	cr.Status.Authentication.DeprecationNotice = ""
 	cr.Status.Authentication.AuthenticationCredentialsFound = &trueDef
 
-	if cr.Status.Authentication.AuthType == metricscfgv1beta1.Token && !isAllowedApiUrl(cr.Status.APIURL) {
-		// do not attach the cluster pull-secret token for non-approved URLs.
-		authConfig.BearerTokenString = ""
-		cr.Status.Authentication.AuthenticationCredentialsFound = &falseDef
-		err := fmt.Errorf(
-			"token authentication is only permitted against approved Red Hat Cost Management endpoints; " +
-				"for custom api_url, set spec.authentication.type=service-account " +
-				"and the appropriate token_url for your environment",
-		)
-		cr.Status.Authentication.AuthErrorMessage = err.Error()
-		return err
-	}
-
 	if cr.Status.Authentication.AuthType == metricscfgv1beta1.Token {
 		cr.Status.Authentication.ValidBasicAuth = nil
 		cr.Status.Authentication.AuthErrorMessage = ""
 		cr.Status.Authentication.LastVerificationTime = nil
-		// Get token from pull secret
-		err := GetPullSecretToken(r, authConfig)
+
+		if !isAllowedApiUrl(cr.Status.APIURL) && cr.Status.Authentication.AuthenticationSecretName == "" {
+			// do not attach the cluster pull-secret token for non-approved URLs.
+			authConfig.BearerTokenString = ""
+			cr.Status.Authentication.AuthenticationCredentialsFound = &falseDef
+			err := fmt.Errorf(
+				"token authentication is only permitted against approved Red Hat Cost Management endpoints; "+
+					"for custom api_url, set spec.authentication.secret_name to a secret with a %q key holding the "+
+					"bearer token, or set spec.authentication.type=service-account and the appropriate token_url",
+				authSecretTokenKey,
+			)
+			cr.Status.Authentication.AuthErrorMessage = err.Error()
+			return err
+		}
+
+		var err error
+		if isAllowedApiUrl(cr.Status.APIURL) {
+			// Get token from pull secret
+			err = GetPullSecretToken(r, authConfig)
+		} else {
+			// custom api_url: use the bearer token provided in the authentication secret
+			err = GetTokenSecret(r, cr, authConfig, reqNamespace)
+		}
 		if err != nil {
-			log.Error(nil, "failed to obtain cluster authentication token")
+			log.Error(nil, "failed to obtain authentication token")
 			cr.Status.Authentication.AuthenticationCredentialsFound = &falseDef
 			cr.Status.Authentication.AuthErrorMessage = err.Error()
 		}
@@ -574,6 +617,54 @@ func setOperatorCommit(r *MetricsConfigReconciler) {
 	}
 }
 
+// checkOpenStackSource verifies (and optionally creates) the OpenStack integration identified by cloud_id.
+func checkOpenStackSource(handler *sources.SourceHandler, cr *metricscfgv1beta1.MetricsConfig) {
+	log := log.WithName("checkOpenStackSource")
+	spec := cr.Spec.OpenStackPrometheusConfig
+	if spec == nil || spec.CloudID == "" {
+		ospSourceSpec = nil
+		return
+	}
+	if cr.Status.OpenStackPrometheus == nil {
+		cr.Status.OpenStackPrometheus = &metricscfgv1beta1.OpenStackPrometheusStatus{}
+	}
+	st := cr.Status.OpenStackPrometheus
+
+	req := sources.OpenStackSourceRequest(spec.SourceName, spec.CloudID, spec.CreateSource != nil && *spec.CreateSource)
+	updated := ospSourceSpec == nil || *ospSourceSpec != req
+	ospSourceSpec = &req
+
+	cycle := int64(1440)
+	if handler.Spec.CheckCycle != nil {
+		cycle = *handler.Spec.CheckCycle
+	}
+	if !updated && !st.LastSourceCheckTime.IsZero() && !checkCycle(log, cycle, st.LastSourceCheckTime, "openstack source check") {
+		return
+	}
+
+	client := crhchttp.GetClient(handler.Auth.ValidateCert)
+	st.SourceError = ""
+	defined, lastCheck, err := ospSourceGetOrCreate(handler, client, req)
+	if err != nil {
+		st.SourceError = err.Error()
+		log.Info("openstack source get or create message", "error", err)
+	}
+	st.SourceDefined = &defined
+	st.LastSourceCheckTime = lastCheck
+}
+
+// openStackSourceExists reports whether the OpenStack integration has been confirmed in cost management.
+func openStackSourceExists(cr *metricscfgv1beta1.MetricsConfig) bool {
+	st := cr.Status.OpenStackPrometheus
+	return st != nil && st.SourceDefined != nil && *st.SourceDefined
+}
+
+// isOpenStackPayload reports whether the payload manifest belongs to the OpenStack integration.
+func isOpenStackPayload(cr *metricscfgv1beta1.MetricsConfig, m packaging.FileInfoManifest) bool {
+	cloudID := packaging.OpenStackCloudID(cr)
+	return cloudID != "" && cloudID != cr.Status.ClusterID && m.ClusterID == cloudID
+}
+
 func checkSource(r *MetricsConfigReconciler, handler *sources.SourceHandler, cr *metricscfgv1beta1.MetricsConfig) {
 	log := log.WithName("checkSource")
 
@@ -634,7 +725,7 @@ func filesToUpload(cr *metricscfgv1beta1.MetricsConfig, dirCfg *dirconfig.Direct
 	return uploadFiles, nil
 }
 
-func (r *MetricsConfigReconciler) uploadFiles(authConfig *crhchttp.AuthConfig, cr *metricscfgv1beta1.MetricsConfig, dirCfg *dirconfig.DirectoryConfig, packager *packaging.FilePackager, uploadFiles []string) error {
+func (r *MetricsConfigReconciler) uploadFiles(authConfig *crhchttp.AuthConfig, cr *metricscfgv1beta1.MetricsConfig, dirCfg *dirconfig.DirectoryConfig, packager *packaging.FilePackager, uploadFiles []string, canUpload func(packaging.FileInfoManifest) bool) error {
 	log := log.WithName("uploadFiles")
 
 	log.Info("files ready for upload: " + strings.Join(uploadFiles, ", "))
@@ -648,6 +739,10 @@ func (r *MetricsConfigReconciler) uploadFiles(authConfig *crhchttp.AuthConfig, c
 		manifestInfo, err := packager.GetFileInfo(filepath.Join(dirCfg.Upload.Path, file))
 		if err != nil {
 			log.Error(err, "Could not read file information from tar.gz")
+			continue
+		}
+		if canUpload != nil && !canUpload(manifestInfo) {
+			log.Info("storing payload until its integration is registered", "file", file, "cluster_id", manifestInfo.ClusterID)
 			continue
 		}
 
@@ -750,7 +845,8 @@ func (r *MetricsConfigReconciler) setAuthAndUpload(ctx context.Context, cr *metr
 	}
 
 	doUpload := uploadFiles != nil
-	doSourceCheck := cr.Status.Source.LastSourceCheckTime.IsZero()
+	doSourceCheck := cr.Status.Source.LastSourceCheckTime.IsZero() ||
+		(cr.Spec.OpenStackPrometheusConfig != nil && (cr.Status.OpenStackPrometheus == nil || cr.Status.OpenStackPrometheus.LastSourceCheckTime.IsZero()))
 
 	if !doUpload && !doSourceCheck {
 		// if there are no files and a time for source check, we do
@@ -772,24 +868,34 @@ func (r *MetricsConfigReconciler) setAuthAndUpload(ctx context.Context, cr *metr
 	}
 	// Check if source is defined and update the status to confirmed/created
 	checkSource(r, handler, cr)
+	checkOpenStackSource(handler, cr)
 
 	if !doUpload {
 		// only attempt upload when files are available to upload
 		return nil
 	}
 
-	// Check if source is defined before attempting upload
+	// Check if the sources are defined before attempting upload. OpenShift and OpenStack payloads are
+	// routed to different integrations, so each payload waits for its own integration.
 	sourceExists := cr.Status.Source.SourceDefined != nil && *cr.Status.Source.SourceDefined
+	ospSourceExists := openStackSourceExists(cr)
 
-	if !sourceExists {
+	if !sourceExists && !ospSourceExists {
 		displayURL := formatURLForDisplay(cr.Status.APIURL)
 		log.Info("valid source does not exist, storing reports until source is configured", "apiURL", displayURL)
 		cr.Status.Upload.UploadError = fmt.Sprintf("Reports are being stored until a valid source is registered at %s", displayURL)
 		return nil
 	}
 
-	// attempt upload only if an integration exists
-	if err := r.uploadFiles(authConfig, cr, dirCfg, packager, uploadFiles); err != nil {
+	canUpload := func(m packaging.FileInfoManifest) bool {
+		if isOpenStackPayload(cr, m) {
+			return ospSourceExists
+		}
+		return sourceExists
+	}
+
+	// attempt upload only for payloads whose integration exists
+	if err := r.uploadFiles(authConfig, cr, dirCfg, packager, uploadFiles, canUpload); err != nil {
 		log.Info("failed to upload files", "error", err)
 		return err
 	}
@@ -902,6 +1008,13 @@ func (r *MetricsConfigReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// attempt to collect prometheus stats and create reports
 	if err := getPromCollector(r, cr); err != nil {
 		log.Info("failed to get prometheus connection", "error", err)
+		r.updateStatusAndLogError(ctx, cr)
+		return ctrl.Result{}, err
+	}
+
+	// optionally connect to the OpenStack (RHOSO) telemetry prometheus
+	if err := getOpenStackPromCollector(ctx, r, cr); err != nil {
+		log.Info("failed to get openstack prometheus connection", "error", err)
 		r.updateStatusAndLogError(ctx, cr)
 		return ctrl.Result{}, err
 	}

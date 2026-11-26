@@ -77,6 +77,7 @@ Defines the `CostManagementMetricsConfig` custom resource that configures the op
 **Key Specs:**
 - **`authentication`**: How to authenticate (token, service-account)
 - **`prometheus_config`**: Prometheus endpoint and connection settings
+- **`openstack_prometheus_config`** (optional): Second Prometheus holding RHOSO telemetry (`ceilometer_*`) metrics; in-cluster https `*.svc` address plus an optional CA Secret reference. No credentials are sent to it. `cloud_id` identifies the OpenStack integration in cost management; `source_name`/`create_source` let the operator verify or create that integration (Sources API source type `openstack`), mirroring `source` for OpenShift. OpenStack payloads are held until the OpenStack integration exists, independently of the OpenShift integration.
 - **`upload`**: Upload schedule, validation, and API path
 - **`packaging`**: Max file size and report retention
 - **`source`**: Sources API integration settings
@@ -85,7 +86,7 @@ Defines the `CostManagementMetricsConfig` custom resource that configures the op
 **Status Fields:**
 - Last collection/upload timestamps
 - Authentication validation status
-- Prometheus connection status
+- Prometheus connection status (and `openstack_prometheus` status when configured)
 - Upload history
 - Source registration status
 
@@ -147,8 +148,9 @@ Queries Prometheus/Thanos for cluster metrics and generates reports.
 
 **Report Generation:**
 ```go
-GenerateReports(cr *MetricsConfig, dirCfg *DirectoryConfig, collector *PrometheusCollector)
+GenerateReports(cr *MetricsConfig, dirCfg *DirectoryConfig, collector *PrometheusCollector, osCollector *PrometheusCollector)
 ```
+`osCollector` is the optional OpenStack telemetry Prometheus collector (nil when `openstack_prometheus_config` is unset).
 > Note: `MetricsConfig` here is a type alias for `CostManagementMetricsConfig`, used throughout the codebase for brevity.
 1. Query Prometheus for each metric type
 2. Process and aggregate results
@@ -158,6 +160,7 @@ GenerateReports(cr *MetricsConfig, dirCfg *DirectoryConfig, collector *Prometheu
    - `cm-openshift-storage-usage-*.csv`
    - `cm-openshift-namespace-usage-*.csv`
    - `cm-openshift-vm-usage-*.csv`
+   - `cm-openstack-instance-usage-*.csv` (only with `openstack_prometheus_config`; one row per OpenStack instance and hour from `ceilometer_*` metrics, using OpenStack columns: `instance_id`, `instance_name`, `project_id`/`project_name`, `user_id`/`user_name`, `compute_host`, `flavor_name`, vCPU, CPU usage, memory and root/ephemeral disk usage, `instance_labels`)
    - `cm-openshift-nvidia-gpu-usage-*.csv`
    - `ros-openshift-container-*.csv`
    - `ros-openshift-namespace-*.csv`
@@ -207,7 +210,15 @@ Compresses reports into tar.gz archives for upload.
 ├── cm-openshift-pod-usage-*.csv
 ├── cm-openshift-node-usage-*.csv
 └── ... (other CSV files)
+
+<timestamp>-cost-mgmt-openstack[-<index>].tar.gz  # only with openstack_prometheus_config
+├── manifest.json                                  # cluster_id = openstack_prometheus_config.cloud_id
+└── cm-openstack-instance-usage-*.csv
 ```
+
+OpenStack reports are packaged in their own payload with a separate manifest (new UUID, `cluster_id`
+set to `cloud_id`), because cost management routes each payload to a single integration by `cluster_id`.
+Both payloads share the timestamp prefix, so `max_reports_to_store` counts and trims them together.
 
 ### 6. HTTP Client (Upload)
 
@@ -254,6 +265,10 @@ Manages cluster registration with Red Hat Sources API.
 2. Query for source matching cluster ID
 3. Update `source_defined` status in CR
 4. Create source if `create_source: true` and missing (experimental)
+
+When `openstack_prometheus_config` is set, the same flow runs for the OpenStack integration (source type
+`openstack`, `source_ref` = `cloud_id`, optional `source_name`/`create_source`), on the same check cycle.
+Its result is reported in `status.openstack_prometheus.source_defined` / `source_error`.
 
 ### 8. Cluster Version Detection
 
@@ -328,6 +343,8 @@ Reconcile()
   ├─► collectPromStats()
   │   ├─► getPromCollector()
   │   │   └─► Create Prometheus client
+  │   ├─► getOpenStackPromCollector() [optional]
+  │   │   └─► Read CA Secret, create OpenStack telemetry Prometheus client
   │   │
   │   └─► collector.GenerateReports()
   │       ├─► Query Prometheus for each metric type
