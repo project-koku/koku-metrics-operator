@@ -1,8 +1,36 @@
 {
+    "$schema": "https://docs.renovatebot.com/renovate-schema.json",
     "extends": [
         "github>konflux-ci/mintmaker//config/renovate/renovate.json"
     ],
     "schedule": [
         "on Tuesday after 3am and before 10am"
+    ],
+    "packageRules": [
+        {
+            "description": "Keep controller-runtime and Kubernetes client modules on a supported peer stack (CRT 0.25 ↔ k8s 0.37).",
+            "matchManagers": [
+                "gomod"
+            ],
+            "matchPackageNames": [
+                "sigs.k8s.io/controller-runtime",
+                "k8s.io/api",
+                "k8s.io/apiextensions-apiserver",
+                "k8s.io/apimachinery",
+                "k8s.io/client-go"
+            ],
+            "groupName": "controller-runtime and kubernetes clients",
+            "automerge": false
+        },
+        {
+            "description": "openshift/api digests can require newer k8s.io/* than the current controller-runtime peer (see #1103). Update it only with a deliberate CRT/k8s stack bump.",
+            "matchManagers": [
+                "gomod"
+            ],
+            "matchPackageNames": [
+                "github.com/openshift/api"
+            ],
+            "enabled": false
+        }
     ]
 }
