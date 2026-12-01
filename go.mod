@@ -1,6 +1,8 @@
 module github.com/project-koku/koku-metrics-operator
 
-go 1.26.10
+go 1.27.3
+
+toolchain go1.27.4
 
 require (
 	github.com/go-logr/logr v1.4.4
@@ -8,7 +10,7 @@ require (
 	github.com/google/go-cmp v0.7.0
 	github.com/google/uuid v1.6.0
 	github.com/mitchellh/mapstructure v1.5.0
-	github.com/onsi/ginkgo/v2 v2.32.1
+	github.com/onsi/ginkgo/v2 v2.34.0
 	github.com/onsi/gomega v1.42.1
 	github.com/openshift/api v0.0.0-20260925090845-44bef346c3f0
 	github.com/operator-framework/api v0.45.0
