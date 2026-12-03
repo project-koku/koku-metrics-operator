@@ -22,10 +22,11 @@ on:
 
 jobs:
   regenerate-manifests:
+    # Use PR author (not github.actor) so maintainer pushes to a bot PR still regenerate.
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      github.actor == 'red-hat-konflux[bot]' ||
-      github.actor == 'dependabot[bot]'
+      github.event.pull_request.user.login == 'red-hat-konflux[bot]' ||
+      github.event.pull_request.user.login == 'dependabot[bot]'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -47,7 +48,8 @@ jobs:
 
       - name: Commit and push if manifests changed
         run: |
-          if git diff --quiet -- config; then
+          # Porcelain + untracked so newly created CRD files are detected too.
+          if [ -z "$(git status --porcelain --untracked-files=all -- config)" ]; then
             echo "Manifests already up to date"
             exit 0
           fi
