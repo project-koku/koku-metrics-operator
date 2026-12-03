@@ -34,6 +34,7 @@ updates:
       k8s.io-dependencies:
         patterns:
           - "*k8s.io*"
+          - "sigs.k8s.io/controller-runtime"
           - "github.com/operator-framework/*"
       testing-framework:
         patterns:
@@ -41,3 +42,8 @@ updates:
       prometheus:
         patterns:
           - "github.com/prometheus/*"
+    ignore:
+      # openshift/api digests can require newer k8s.io/* than the current
+      # controller-runtime peer stack (see #1103). Bump it only with a
+      # deliberate CRT/k8s upgrade.
+      - dependency-name: "github.com/openshift/api"
