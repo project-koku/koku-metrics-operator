@@ -48,6 +48,29 @@ type PrometheusConnection interface {
 	Query(ctx context.Context, query string, ts time.Time, opts ...promv1.Option) (model.Value, promv1.Warnings, error)
 }
 
+// promQuerier is the subset of promv1.API used by the collector. Kept narrow so
+// tests can stub Query/QueryRange without implementing the full API surface.
+type promQuerier interface {
+	Query(ctx context.Context, query string, ts time.Time, opts ...promv1.Option) (model.Value, promv1.Warnings, promv1.Infos, error)
+	QueryRange(ctx context.Context, query string, r promv1.Range, opts ...promv1.Option) (model.Value, promv1.Warnings, promv1.Infos, error)
+}
+
+// promAPIAdapter wraps a promQuerier so Infos returned by newer client_golang
+// versions are dropped while keeping the collector interface stable.
+type promAPIAdapter struct {
+	api promQuerier
+}
+
+func (a promAPIAdapter) Query(ctx context.Context, query string, ts time.Time, opts ...promv1.Option) (model.Value, promv1.Warnings, error) {
+	val, warnings, _, err := a.api.Query(ctx, query, ts, opts...)
+	return val, warnings, err
+}
+
+func (a promAPIAdapter) QueryRange(ctx context.Context, query string, r promv1.Range, opts ...promv1.Option) (model.Value, promv1.Warnings, error) {
+	val, warnings, _, err := a.api.QueryRange(ctx, query, r, opts...)
+	return val, warnings, err
+}
+
 // PrometheusConfig provides the configuration options to set up a Prometheus connections from a URL.
 type PrometheusConfig struct {
 	// Address is the URL to reach Prometheus.
@@ -157,7 +180,7 @@ func SetPrometheusConnection(c *PrometheusCollector) error {
 	if err != nil {
 		return fmt.Errorf("cannot create prometheus client: %v", err)
 	}
-	c.PromConn = promv1.NewAPI(client)
+	c.PromConn = promAPIAdapter{api: promv1.NewAPI(client)}
 
 	return nil
 }
