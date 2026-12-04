@@ -1,48 +1,101 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-
   "tekton": {
-    "includePaths": [".tekton/**"]
+    "includePaths": [
+      ".tekton/**"
+    ]
   },
-  "enabledManagers": ["tekton", "dockerfile", "gomod"],
+  "enabledManagers": [
+    "tekton",
+    "dockerfile",
+    "gomod"
+  ],
   "prConcurrentLimit": 4,
-  "addLabels": ["dependencies"],
+  "addLabels": [
+    "dependencies"
+  ],
   "gomod": {
     "enabled": true,
     "packageRules": [
       {
-        "matchManagers": ["gomod"],
+        "matchManagers": [
+          "gomod"
+        ],
         "constraintsFiltering": "strict"
       },
       {
-        "matchDepNames": ["go"],
-        "matchDepTypes": ["golang", "toolchain"],
+        "matchDepNames": [
+          "go"
+        ],
+        "matchDepTypes": [
+          "golang",
+          "toolchain"
+        ],
         "enabled": false
       },
       {
-        "matchPackageNames": ["*"],
-        "matchUpdateTypes": ["digest", "patch", "minor"],
+        "matchPackageNames": [
+          "*"
+        ],
+        "matchUpdateTypes": [
+          "digest",
+          "patch",
+          "minor"
+        ],
         "groupName": "all go deps (non-major)",
         "groupSlug": "go-deps-non-major"
       },
       {
-        "matchPackageNames": ["*"],
-        "matchUpdateTypes": ["major"],
+        "matchPackageNames": [
+          "*"
+        ],
+        "matchUpdateTypes": [
+          "major"
+        ],
         "groupName": "all go deps (major)",
         "groupSlug": "go-deps-major"
       }
     ]
   },
-  "ignorePaths": ["vendor/**"],
+  "ignorePaths": [
+    "vendor/**"
+  ],
   "packageRules": [
     {
-      "matchDatasources": ["docker"],
+      "matchDatasources": [
+        "docker"
+      ],
       "matchPackageNames": [
         "registry.redhat.io/ubi9/go-toolset",
         "registry.redhat.io/ubi9/ubi-micro",
         "registry.redhat.io/ubi9/ubi"
       ],
       "versioning": "redhat"
+    },
+    {
+      "description": "openshift/api digests can require newer k8s.io/* than the current controller-runtime peer (see #1103). Update it only with a deliberate CRT/k8s stack bump.",
+      "matchManagers": [
+        "gomod"
+      ],
+      "matchPackageNames": [
+        "github.com/openshift/api"
+      ],
+      "enabled": false
+    },
+    {
+      "description": "Keep controller-runtime and Kubernetes client modules on a supported peer stack.",
+      "matchManagers": [
+        "gomod"
+      ],
+      "matchPackageNames": [
+        "sigs.k8s.io/controller-runtime",
+        "k8s.io/api",
+        "k8s.io/apiextensions-apiserver",
+        "k8s.io/apimachinery",
+        "k8s.io/client-go"
+      ],
+      "groupName": "controller-runtime and kubernetes clients",
+      "automerge": false
     }
   ]
 }
