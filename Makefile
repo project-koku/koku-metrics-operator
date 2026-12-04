@@ -396,7 +396,7 @@ ENVTEST_NOT_LOCAL ?= $(shell go env GOPATH)/bin/$(shell go env GOOS)_$(shell go 
 ## Tool Versions
 KUSTOMIZE_VERSION ?= v5.8.1
 CONTROLLER_TOOLS_VERSION ?= v0.20.0
-SETUP_ENVTEST_VERSION ?= release-0.22
+SETUP_ENVTEST_VERSION ?= release-0.25
 YQ_VERSION ?= v4.52.2
 
 # Set the Operator SDK version to use. By default, what is installed on the system is used.
