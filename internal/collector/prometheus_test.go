@@ -437,6 +437,63 @@ func TestStatusHelper(t *testing.T) {
 	}
 }
 
+type stubPromQuerier struct {
+	queryVal      model.Value
+	queryWarns    promv1.Warnings
+	queryInfos    promv1.Infos
+	queryErr      error
+	rangeVal      model.Value
+	rangeWarns    promv1.Warnings
+	rangeInfos    promv1.Infos
+	rangeErr      error
+	queryCalled   bool
+	rangeCalled   bool
+}
+
+func (s *stubPromQuerier) Query(ctx context.Context, query string, ts time.Time, opts ...promv1.Option) (model.Value, promv1.Warnings, promv1.Infos, error) {
+	s.queryCalled = true
+	return s.queryVal, s.queryWarns, s.queryInfos, s.queryErr
+}
+
+func (s *stubPromQuerier) QueryRange(ctx context.Context, query string, r promv1.Range, opts ...promv1.Option) (model.Value, promv1.Warnings, promv1.Infos, error) {
+	s.rangeCalled = true
+	return s.rangeVal, s.rangeWarns, s.rangeInfos, s.rangeErr
+}
+
+func TestPromAPIAdapterDropsInfos(t *testing.T) {
+	stub := &stubPromQuerier{
+		queryVal:   model.Vector{},
+		queryWarns: promv1.Warnings{"q-warn"},
+		queryInfos: promv1.Infos{"q-info"},
+		rangeVal:   model.Matrix{},
+		rangeWarns: promv1.Warnings{"r-warn"},
+		rangeInfos: promv1.Infos{"r-info"},
+	}
+	adapter := promAPIAdapter{api: stub}
+
+	qVal, qWarns, qErr := adapter.Query(context.Background(), "up", time.Now())
+	if qErr != nil {
+		t.Fatalf("Query returned unexpected error: %v", qErr)
+	}
+	if !stub.queryCalled {
+		t.Fatal("expected stub Query to be called")
+	}
+	if qVal == nil || len(qWarns) != 1 || qWarns[0] != "q-warn" {
+		t.Fatalf("Query dropped unexpected data: val=%v warns=%v", qVal, qWarns)
+	}
+
+	rVal, rWarns, rErr := adapter.QueryRange(context.Background(), "up", promv1.Range{})
+	if rErr != nil {
+		t.Fatalf("QueryRange returned unexpected error: %v", rErr)
+	}
+	if !stub.rangeCalled {
+		t.Fatal("expected stub QueryRange to be called")
+	}
+	if rVal == nil || len(rWarns) != 1 || rWarns[0] != "r-warn" {
+		t.Fatalf("QueryRange dropped unexpected data: val=%v warns=%v", rVal, rWarns)
+	}
+}
+
 func TestSetPrometheusConnection(t *testing.T) {
 	setPrometheusConnectionTests := []struct {
 		name        string
