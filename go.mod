@@ -12,7 +12,7 @@ require (
 	github.com/mitchellh/mapstructure v1.5.0
 	github.com/onsi/ginkgo/v2 v2.34.0
 	github.com/onsi/gomega v1.44.0
-	github.com/openshift/api v0.0.0-20260925090845-44bef346c3f0
+	github.com/openshift/api v0.0.0-20261207105703-485a6b53d986
 	github.com/operator-framework/api v0.47.1
 	github.com/prometheus/client_golang v1.25.0
 	github.com/prometheus/common v0.72.0
