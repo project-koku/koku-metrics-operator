@@ -26,6 +26,9 @@ const (
 	// OpenShiftSourceType The value to query to find the source type ID.
 	OpenShiftSourceType string = "openshift"
 
+	// OpenStackSourceType The value to query to find the OpenStack source type ID.
+	OpenStackSourceType string = "openstack"
+
 	// ApplicationTypesEndpoint The endpoint for retrieving application types.
 	ApplicationTypesEndpoint string = "application_types"
 
@@ -109,6 +112,46 @@ type sourcePostReq struct {
 	errKey   string
 }
 
+// SourceRequest describes the integration (source) to look up or create in the Sources API.
+type SourceRequest struct {
+	// TypeName is the Sources API source type name, e.g. "openshift" or "openstack".
+	TypeName string
+	// Label is the human readable source type used in messages, e.g. "OpenShift".
+	Label string
+	// RefLabel is the human readable name of the source_ref used in messages, e.g. "Cluster ID".
+	RefLabel string
+	// Name is the integration name. When empty, the integration is looked up by Ref only.
+	Name string
+	// Ref is the source_ref of the integration (cluster ID / cloud ID).
+	Ref string
+	// Create creates the integration when it does not exist.
+	Create bool
+}
+
+// OpenShiftSourceRequest returns the request for the OpenShift integration configured in the handler.
+func OpenShiftSourceRequest(handler *SourceHandler) SourceRequest {
+	return SourceRequest{
+		TypeName: OpenShiftSourceType,
+		Label:    "OpenShift",
+		RefLabel: "Cluster ID",
+		Name:     handler.Spec.SourceName,
+		Ref:      handler.Auth.ClusterID,
+		Create:   handler.Spec.CreateSource != nil && *handler.Spec.CreateSource,
+	}
+}
+
+// OpenStackSourceRequest returns the request for an OpenStack integration identified by cloudID.
+func OpenStackSourceRequest(name, cloudID string, create bool) SourceRequest {
+	return SourceRequest{
+		TypeName: OpenStackSourceType,
+		Label:    "OpenStack",
+		RefLabel: "Cloud ID",
+		Name:     name,
+		Ref:      cloudID,
+		Create:   create,
+	}
+}
+
 type SourceHandler struct {
 	APIURL string
 	Auth   *crhchttp.AuthConfig
@@ -170,13 +213,18 @@ func doRequest(handler *SourceHandler, r *http.Request, client crhchttp.HTTPClie
 
 // GetSourceTypeID Request the source type ID for OpenShift
 func GetSourceTypeID(handler *SourceHandler, client crhchttp.HTTPClient) (string, error) {
+	return GetSourceTypeIDByName(handler, client, OpenShiftSourceType, "OpenShift")
+}
+
+// GetSourceTypeIDByName Request the source type ID for the given source type name
+func GetSourceTypeIDByName(handler *SourceHandler, client crhchttp.HTTPClient, typeName, label string) (string, error) {
 	log := log.WithName("GetSourceTypeID")
 	request := &sourceGetReq{
 		client:   client,
 		root:     handler.APIURL + handler.Spec.SourcesAPIPath,
 		endpoint: SourceTypesEndpoint,
-		queries:  map[string]string{NameFilterQueryParam: OpenShiftSourceType},
-		errKey:   "OpenShift source type lookup",
+		queries:  map[string]string{NameFilterQueryParam: typeName},
+		errKey:   label + " source type lookup",
 	}
 
 	// Get Source Type ID
@@ -190,13 +238,13 @@ func GetSourceTypeID(handler *SourceHandler, client crhchttp.HTTPClient) (string
 	err = json.Unmarshal(bodyBytes, &data)
 	if err != nil {
 		log.Error(err, "could not parse output of response")
-		return "", fmt.Errorf("failed to parse OpenShift source type response from Sources API: %v", err)
+		return "", fmt.Errorf("failed to parse %s source type response from Sources API: %v", label, err)
 	}
 
 	if data.Meta.Count != 1 {
-		err = fmt.Errorf("the openshift source type was not found, response count was %d", data.Meta.Count)
+		err = fmt.Errorf("the %s source type was not found, response count was %d", typeName, data.Meta.Count)
 		log.Error(err, "unexpected response from source type API")
-		return "", fmt.Errorf("failed to obtain the source type ID for OpenShift: %v", err)
+		return "", fmt.Errorf("failed to obtain the source type ID for %s: %v", label, err)
 	}
 
 	return data.Data[0].ID, nil
@@ -293,13 +341,17 @@ func GetApplicationTypeID(handler *SourceHandler, client crhchttp.HTTPClient) (s
 
 // PostSource Creates a source with the provided name and cluster ID
 func PostSource(handler *SourceHandler, client crhchttp.HTTPClient, sourceTypeID string) (*SourceItem, error) {
+	return postSource(handler, client, sourceTypeID, OpenShiftSourceRequest(handler))
+}
+
+func postSource(handler *SourceHandler, client crhchttp.HTTPClient, sourceTypeID string, req SourceRequest) (*SourceItem, error) {
 	log := log.WithName("PostSource")
 	request := &sourcePostReq{
 		client:   client,
 		root:     handler.APIURL + handler.Spec.SourcesAPIPath,
 		endpoint: SourcesEndpoint,
-		values:   map[string]string{"source_type_id": sourceTypeID, "name": handler.Spec.SourceName, "source_ref": handler.Auth.ClusterID},
-		errKey:   "creating the OpenShift source",
+		values:   map[string]string{"source_type_id": sourceTypeID, "name": req.Name, "source_ref": req.Ref},
+		errKey:   "creating the " + req.Label + " source",
 	}
 
 	// Post Source
@@ -322,12 +374,16 @@ func PostSource(handler *SourceHandler, client crhchttp.HTTPClient, sourceTypeID
 
 // PostApplication Associate a source with an application
 func PostApplication(handler *SourceHandler, client crhchttp.HTTPClient, source *SourceItem, appTypeID string) error {
+	return postApplication(handler, client, source, appTypeID, "OpenShift")
+}
+
+func postApplication(handler *SourceHandler, client crhchttp.HTTPClient, source *SourceItem, appTypeID, label string) error {
 	request := &sourcePostReq{
 		client:   client,
 		root:     handler.APIURL + handler.Spec.SourcesAPIPath,
 		endpoint: ApplicationsEndpoint,
 		values:   map[string]string{"source_id": source.ID, "application_type_id": appTypeID},
-		errKey:   "creating the OpenShift source with the Cost Management application",
+		errKey:   "creating the " + label + " source with the Cost Management application",
 	}
 
 	// Post Source
@@ -344,6 +400,10 @@ func PostApplication(handler *SourceHandler, client crhchttp.HTTPClient, source 
 
 // SourceCreate Creates a source with the provided name and cluster ID
 func SourceCreate(handler *SourceHandler, client crhchttp.HTTPClient, sourceTypeID string) (*SourceItem, error) {
+	return sourceCreate(handler, client, sourceTypeID, OpenShiftSourceRequest(handler))
+}
+
+func sourceCreate(handler *SourceHandler, client crhchttp.HTTPClient, sourceTypeID string, req SourceRequest) (*SourceItem, error) {
 	log := log.WithName("SourceGetOrCreate")
 
 	// Get App Type ID
@@ -354,80 +414,102 @@ func SourceCreate(handler *SourceHandler, client crhchttp.HTTPClient, sourceType
 	log.Info("cost Management application type is " + appTypeID)
 
 	// Create the source
-	s, err := PostSource(handler, client, sourceTypeID)
+	s, err := postSource(handler, client, sourceTypeID, req)
 	if err == nil {
 		// Associate the source with Cost Management
-		err = PostApplication(handler, client, s, appTypeID)
+		err = postApplication(handler, client, s, appTypeID, req.Label)
 	}
 
 	return s, err
 }
 
-// SourceGetOrCreate Check if source exists, if not create the source if specified
+// SourceGetOrCreate Check if the OpenShift source exists, if not create the source if specified
 func SourceGetOrCreate(handler *SourceHandler, client crhchttp.HTTPClient) (bool, metav1.Time, error) {
+	return SourceGetOrCreateFor(handler, client, OpenShiftSourceRequest(handler))
+}
+
+// SourceGetOrCreateFor Check if the requested source exists, if not create the source if specified
+func SourceGetOrCreateFor(handler *SourceHandler, client crhchttp.HTTPClient, req SourceRequest) (bool, metav1.Time, error) {
 	log := log.WithName("SourceGetOrCreate")
 	currentTime := metav1.Now()
 
 	// Get Source Type ID
-	openShiftSourceTypeID, err := GetSourceTypeID(handler, client)
+	sourceTypeID, err := GetSourceTypeIDByName(handler, client, req.TypeName, req.Label)
 	if err != nil {
 		return false, currentTime, err
 	}
-	log.Info("OpenShift source type is " + openShiftSourceTypeID)
+	log.Info(req.Label + " source type is " + sourceTypeID)
 
 	// Check if Source exists already
-	source, err := CheckSourceExists(handler, client, openShiftSourceTypeID, handler.Spec.SourceName, handler.Auth.ClusterID)
+	source, err := CheckSourceExists(handler, client, sourceTypeID, req.Name, req.Ref)
 	if err != nil {
 		return false, currentTime, err
 	}
 	if source != nil {
 		return true, metav1.Now(), nil
 	}
-	log.Info("create source = " + strconv.FormatBool(*handler.Spec.CreateSource))
-	msg := fmt.Sprintf("No OpenShift source registered with name %s and Cluster ID %s.", handler.Spec.SourceName, handler.Auth.ClusterID)
-	if !*handler.Spec.CreateSource {
+	log.Info("create source = " + strconv.FormatBool(req.Create))
+	var msg string
+	if req.Name == "" {
+		msg = fmt.Sprintf("No %s source registered with %s %s.", req.Label, req.RefLabel, req.Ref)
+	} else {
+		msg = fmt.Sprintf("No %s source registered with name %s and %s %s.", req.Label, req.Name, req.RefLabel, req.Ref)
+	}
+	if !req.Create {
 		return false, metav1.Now(), fmt.Errorf("%s", msg)
+	}
+	if req.Name == "" {
+		return false, metav1.Now(), fmt.Errorf("%s A source name is required to create it.", msg)
 	}
 	log.Info(msg)
 
-	// Check if cluster ID is registered
-	source, err = CheckSourceExists(handler, client, openShiftSourceTypeID, "", handler.Auth.ClusterID)
+	// Check if the source_ref is registered
+	source, err = CheckSourceExists(handler, client, sourceTypeID, "", req.Ref)
 	if err != nil {
 		return false, currentTime, err
 	}
 	if source != nil {
-		errMsg := fmt.Sprintf("This cluster may already be registered because an OpenShift source with Cluster ID %s is already registered with a different name (%s).", handler.Auth.ClusterID, source.Name)
+		errMsg := fmt.Sprintf("This %s may already be registered because an %s source with %s %s is already registered with a different name (%s).",
+			sourceSubject(req), req.Label, req.RefLabel, req.Ref, source.Name)
 		log.Info(errMsg)
 		return false, metav1.Now(), fmt.Errorf("%s", errMsg)
 	}
 
 	// Check if source name is already in use
-	source, err = CheckSourceExists(handler, client, "", handler.Spec.SourceName, "")
+	source, err = CheckSourceExists(handler, client, "", req.Name, "")
 	if err != nil {
 		return false, currentTime, err
 	}
 	if source != nil {
 		var errMsg string
-		if source.SourceTypeID != openShiftSourceTypeID {
-			errMsg = fmt.Sprintf("A non-OpenShift source with name %s is already registered. Source names must be unique.", handler.Spec.SourceName)
+		if source.SourceTypeID != sourceTypeID {
+			errMsg = fmt.Sprintf("A non-%s source with name %s is already registered. Source names must be unique.", req.Label, req.Name)
 		} else {
-			errMsg = fmt.Sprintf("An OpenShift source with name %s is registered with a different cluster identifier of %s."+
-				" Another cluster may already be registered with this name. Source names must be unique.",
-				handler.Spec.SourceName, source.SourceRef)
+			errMsg = fmt.Sprintf("An %s source with name %s is registered with a different %s identifier of %s."+
+				" Another %s may already be registered with this name. Source names must be unique.",
+				req.Label, req.Name, sourceSubject(req), source.SourceRef, sourceSubject(req))
 		}
 		log.Info(errMsg)
 		return false, metav1.Now(), fmt.Errorf("%s", errMsg)
 	}
 
 	// No source is registered with this name
-	// No OpenShift source is registered with this cluster ID
-	log.Info(fmt.Sprintf("attempting to create OpenShift source registered with name %s and clusterID %s.", handler.Spec.SourceName, handler.Auth.ClusterID))
+	// No source of this type is registered with this source_ref
+	log.Info(fmt.Sprintf("attempting to create %s source registered with name %s and %s %s.", req.Label, req.Name, req.RefLabel, req.Ref))
 
 	// Create the source
-	_, err = SourceCreate(handler, client, openShiftSourceTypeID)
+	_, err = sourceCreate(handler, client, sourceTypeID, req)
 	if err != nil {
 		return false, metav1.Now(), err
 	}
 
 	return true, metav1.Now(), nil
+}
+
+// sourceSubject returns what a source of the request type represents, used in messages.
+func sourceSubject(req SourceRequest) string {
+	if req.TypeName == OpenStackSourceType {
+		return "cloud"
+	}
+	return "cluster"
 }

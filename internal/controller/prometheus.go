@@ -14,6 +14,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	metricscfgv1beta1 "github.com/project-koku/koku-metrics-operator/api/v1beta1"
+	"github.com/project-koku/koku-metrics-operator/internal/cloudid"
 	"github.com/project-koku/koku-metrics-operator/internal/collector"
 	"github.com/project-koku/koku-metrics-operator/internal/dirconfig"
 )
@@ -29,6 +30,8 @@ var (
 	promCfgSetter  collector.PrometheusConfigurationSetter = collector.SetPrometheusConfig
 	promConnSetter collector.PrometheusConnectionSetter    = collector.SetPrometheusConnection
 	promConnTester collector.PrometheusConnectionTester    = collector.TestPrometheusConnection
+
+	ospPromCfgSetter collector.OpenStackPrometheusConfigurationSetter = collector.SetOpenStackPrometheusConfig
 
 	retryTracker map[time.Time]int = make(map[time.Time]int)
 )
@@ -132,6 +135,116 @@ func getPromCollector(r *MetricsConfigReconciler, cr *metricscfgv1beta1.MetricsC
 	return r.promCollector.GetPromConn(cr, promCfgSetter, promConnSetter, promConnTester)
 }
 
+// getOpenStackCA reads the PEM CA bundle referenced by the OpenStack prometheus spec, if any.
+func getOpenStackCA(ctx context.Context, r *MetricsConfigReconciler, spec *metricscfgv1beta1.OpenStackPrometheusSpec) (string, error) {
+	ref := spec.CASecretRef
+	if ref == nil {
+		return "", nil
+	}
+	namespace := ref.Namespace
+	if namespace == "" {
+		namespace = r.Namespace
+	}
+	key := ref.Key
+	if key == "" {
+		key = "ca.crt"
+	}
+	secret := &corev1.Secret{}
+	// The CA Secret usually lives in the OpenStack namespace, which the namespace-scoped cache does not watch,
+	// so read it directly when an uncached reader is available.
+	reader := r.apiReader
+	if reader == nil {
+		reader = r.Client
+	}
+	if err := reader.Get(ctx, types.NamespacedName{Namespace: namespace, Name: ref.Name}, secret); err != nil {
+		return "", fmt.Errorf("failed to get openstack prometheus CA secret %s/%s: %w", namespace, ref.Name, err)
+	}
+	ca, ok := secret.Data[key]
+	if !ok || len(ca) == 0 {
+		return "", fmt.Errorf("openstack prometheus CA secret %s/%s has no key %q", namespace, ref.Name, key)
+	}
+	return string(ca), nil
+}
+
+// getOpenStackPromCollector configures the optional OpenStack telemetry prometheus collector.
+// When the CR does not configure it, the collector is cleared and no OpenStack report is generated.
+// getOpenStackPromCollectors configures one collector per configured OpenStack cloud. Per-cloud configuration
+// and connection failures are recorded in that cloud's status; they do not block the remaining clouds.
+func getOpenStackPromCollectors(ctx context.Context, r *MetricsConfigReconciler, cr *metricscfgv1beta1.MetricsConfig) error {
+	specs := cr.Spec.OpenStackPrometheusConfigs
+	if len(specs) == 0 {
+		r.ospCollectors = nil
+		r.ospClouds = nil
+		cr.Status.OpenStackPrometheusConfigs = nil
+		return nil
+	}
+
+	// Preserve the status previously reported for each cloud (source checks, etc.).
+	previous := make(map[string]metricscfgv1beta1.OpenStackPrometheusStatus, len(cr.Status.OpenStackPrometheusConfigs))
+	for _, st := range cr.Status.OpenStackPrometheusConfigs {
+		previous[st.CloudID] = st
+	}
+
+	seenIDs := make(map[string]bool, len(specs))
+	seenTokens := make(map[string]string, len(specs))
+	collectors := make(map[string]*collector.PrometheusCollector, len(specs))
+	clouds := make([]collector.OpenStackCloud, 0, len(specs))
+	statuses := make([]metricscfgv1beta1.OpenStackPrometheusStatus, 0, len(specs))
+
+	for i := range specs {
+		spec := specs[i]
+		if spec.CloudID == "" {
+			return fmt.Errorf("openstack cloud_id is required for every configured cloud")
+		}
+		if seenIDs[spec.CloudID] {
+			return fmt.Errorf("duplicate openstack cloud_id %q", spec.CloudID)
+		}
+		seenIDs[spec.CloudID] = true
+		token := cloudid.Token(spec.CloudID)
+		if other, ok := seenTokens[token]; ok {
+			return fmt.Errorf("openstack cloud_ids %q and %q map to the same report token %q", other, spec.CloudID, token)
+		}
+		seenTokens[token] = spec.CloudID
+
+		st, ok := previous[spec.CloudID]
+		if !ok {
+			st = metricscfgv1beta1.OpenStackPrometheusStatus{}
+		}
+		st.CloudID = spec.CloudID
+
+		c := r.ospCollectors[spec.CloudID]
+		if c == nil {
+			c = collector.NewPromCollector(r.SecretPath)
+		}
+		c.TimeSeries = nil
+		c.ContextTimeout = r.promCollector.ContextTimeout
+		collectors[spec.CloudID] = c
+
+		caPEM, err := getOpenStackCA(ctx, r, &spec)
+		if err != nil {
+			st.PrometheusConfigured = false
+			st.ConfigError = err.Error()
+			statuses = append(statuses, st)
+			log.Info("failed to read openstack prometheus CA", "cloud_id", spec.CloudID, "error", err)
+			continue
+		}
+		if err := c.GetOpenStackPromConn(&spec, &st, caPEM, ospPromCfgSetter, promConnSetter, promConnTester); err != nil {
+			statuses = append(statuses, st)
+			log.Info("failed to get openstack prometheus connection", "cloud_id", spec.CloudID, "error", err)
+			continue
+		}
+		statuses = append(statuses, st)
+		if c.PromConn != nil {
+			clouds = append(clouds, collector.OpenStackCloud{CloudID: spec.CloudID, FileToken: token, Collector: c})
+		}
+	}
+
+	r.ospCollectors = collectors
+	r.ospClouds = clouds
+	cr.Status.OpenStackPrometheusConfigs = statuses
+	return nil
+}
+
 func isQueryNeeded(start time.Time) bool {
 	retryCount, ok := retryTracker[start]
 	if !ok {
@@ -174,7 +287,16 @@ func collectPromStats(r *MetricsConfigReconciler, cr *metricscfgv1beta1.MetricsC
 	}
 
 	log.Info("generating reports for range", "start", formattedStart, "end", formattedEnd)
-	if err := collector.GenerateReports(cr, dirCfg, r.promCollector); err != nil {
+	cloudErrors, err := collector.GenerateReports(cr, dirCfg, r.promCollector, r.ospClouds)
+	for i := range cr.Status.OpenStackPrometheusConfigs {
+		st := &cr.Status.OpenStackPrometheusConfigs[i]
+		st.CollectionError = ""
+		if cerr, failed := cloudErrors[st.CloudID]; failed {
+			st.CollectionError = cerr.Error()
+			log.Error(cerr, "openstack cloud reports failed for range", "cloud_id", st.CloudID, "start", formattedStart, "end", formattedEnd)
+		}
+	}
+	if err != nil {
 		cr.Status.Reports.DataCollected = false
 		if errors.Is(err, collector.ErrNoData) {
 			cr.Status.Prometheus.LastQuerySuccessTime = t

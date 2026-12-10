@@ -166,7 +166,7 @@ func TestGenerateReports(t *testing.T) {
 		},
 		TimeSeries: &copyfakeTimeRange,
 	}
-	if err := GenerateReports(fakeCR, fakeDirCfg, fakeCollector); err != nil {
+	if _, err := GenerateReports(fakeCR, fakeDirCfg, fakeCollector, nil); err != nil {
 		t.Errorf("Failed to generate reports: %v", err)
 	}
 
@@ -229,7 +229,7 @@ func TestGenerateReportsNoROS(t *testing.T) {
 	}
 	noRosCR := fakeCR.DeepCopy()
 	noRosCR.Spec.PrometheusConfig.DisableMetricsCollectionResourceOptimization = &trueDef
-	if err := GenerateReports(noRosCR, fakeDirCfg, fakeCollector); err != nil {
+	if _, err := GenerateReports(noRosCR, fakeDirCfg, fakeCollector, nil); err != nil {
 		t.Errorf("Failed to generate reports: %v", err)
 	}
 
@@ -270,7 +270,7 @@ func TestGenerateReportsNoEnabledROS(t *testing.T) {
 		TimeSeries: &copyfakeTimeRange,
 	}
 	var err error
-	if err = GenerateReports(fakeCR, fakeDirCfg, fakeCollector); err == nil {
+	if _, err = GenerateReports(fakeCR, fakeDirCfg, fakeCollector, nil); err == nil {
 		t.Errorf("Something failed: %v", err)
 	}
 	if !errors.Is(err, ErrROSNoEnabledNamespaces) {
@@ -325,7 +325,7 @@ func TestGenerateReportsNoCost(t *testing.T) {
 	}
 	noCostCR := fakeCR.DeepCopy()
 	noCostCR.Spec.PrometheusConfig.DisableMetricsCollectionCostManagement = &trueDef
-	if err := GenerateReports(noCostCR, fakeDirCfg, fakeCollector); err != nil {
+	if _, err := GenerateReports(noCostCR, fakeDirCfg, fakeCollector, nil); err != nil {
 		t.Errorf("Failed to generate reports: %v", err)
 	}
 
@@ -395,7 +395,7 @@ func TestGenerateReportsQueryErrors(t *testing.T) {
 	for _, q := range *namespaceQueries {
 		mapResults[q.QueryString] = &mockPromResult{err: errors.New(namespaceError)}
 	}
-	err := GenerateReports(fakeCR, fakeDirCfg, fakeCollector)
+	_, err := GenerateReports(fakeCR, fakeDirCfg, fakeCollector, nil)
 	if !strings.Contains(err.Error(), namespaceError) {
 		t.Errorf("GenerateReports %s was expected, got %v", namespaceError, err)
 	}
@@ -410,7 +410,7 @@ func TestGenerateReportsQueryErrors(t *testing.T) {
 	for _, q := range *volQueries {
 		mapResults[q.QueryString] = &mockPromResult{err: errors.New(storageError)}
 	}
-	err = GenerateReports(fakeCR, fakeDirCfg, fakeCollector)
+	_, err = GenerateReports(fakeCR, fakeDirCfg, fakeCollector, nil)
 	if !strings.Contains(err.Error(), storageError) {
 		t.Errorf("GenerateReports %s was expected, got %v", storageError, err)
 	}
@@ -425,7 +425,7 @@ func TestGenerateReportsQueryErrors(t *testing.T) {
 	for _, q := range *podQueries {
 		mapResults[q.QueryString] = &mockPromResult{err: errors.New(podError)}
 	}
-	err = GenerateReports(fakeCR, fakeDirCfg, fakeCollector)
+	_, err = GenerateReports(fakeCR, fakeDirCfg, fakeCollector, nil)
 	if !strings.Contains(err.Error(), podError) {
 		t.Errorf("GenerateReports %s was expected, got %v", podError, err)
 	}
@@ -440,7 +440,7 @@ func TestGenerateReportsQueryErrors(t *testing.T) {
 	for _, q := range *vmQueries {
 		mapResults[q.QueryString] = &mockPromResult{err: errors.New(vmError)}
 	}
-	err = GenerateReports(fakeCR, fakeDirCfg, fakeCollector)
+	_, err = GenerateReports(fakeCR, fakeDirCfg, fakeCollector, nil)
 	if !strings.Contains(err.Error(), vmError) {
 		t.Errorf("GenerateReports %s was expected, got %v", vmError, err)
 	}
@@ -455,7 +455,7 @@ func TestGenerateReportsQueryErrors(t *testing.T) {
 	for _, q := range append(*costNvidiaGpuMemoryCapacityMIGQueries, *costNvidiaGpuMemoryCapacityNonMIGQueries...) {
 		mapResults[q.QueryString] = &mockPromResult{err: errors.New(gpuCapacityError)}
 	}
-	err = GenerateReports(fakeCR, fakeDirCfg, fakeCollector)
+	_, err = GenerateReports(fakeCR, fakeDirCfg, fakeCollector, nil)
 	if !strings.Contains(err.Error(), gpuCapacityError) {
 		t.Errorf("GenerateReports %s was expected, got %v", gpuCapacityError, err)
 	}
@@ -470,7 +470,7 @@ func TestGenerateReportsQueryErrors(t *testing.T) {
 	for _, q := range *costNvidiaGpuUtilizationQueries {
 		mapResults[q.QueryString] = &mockPromResult{err: errors.New(gpuUtilizationError)}
 	}
-	err = GenerateReports(fakeCR, fakeDirCfg, fakeCollector)
+	_, err = GenerateReports(fakeCR, fakeDirCfg, fakeCollector, nil)
 	if !strings.Contains(err.Error(), gpuUtilizationError) {
 		t.Errorf("GenerateReports %s was expected, got %v", gpuUtilizationError, err)
 	}
@@ -485,7 +485,7 @@ func TestGenerateReportsQueryErrors(t *testing.T) {
 	for _, q := range *costNvidiaGpuMaxSlicesQueries {
 		mapResults[q.QueryString] = &mockPromResult{err: errors.New(gpuMaxSlicesError)}
 	}
-	err = GenerateReports(fakeCR, fakeDirCfg, fakeCollector)
+	_, err = GenerateReports(fakeCR, fakeDirCfg, fakeCollector, nil)
 	if !strings.Contains(err.Error(), gpuMaxSlicesError) {
 		t.Errorf("GenerateReports %s was expected, got %v", gpuMaxSlicesError, err)
 	}
@@ -500,7 +500,7 @@ func TestGenerateReportsQueryErrors(t *testing.T) {
 	for _, q := range *nodeQueries {
 		mapResults[q.QueryString] = &mockPromResult{err: errors.New(nodeError)}
 	}
-	err = GenerateReports(fakeCR, fakeDirCfg, fakeCollector)
+	_, err = GenerateReports(fakeCR, fakeDirCfg, fakeCollector, nil)
 	if !strings.Contains(err.Error(), nodeError) {
 		t.Errorf("GenerateReports %s was expected, got %v", nodeError, err)
 	}
@@ -515,7 +515,7 @@ func TestGenerateReportsQueryErrors(t *testing.T) {
 	for _, q := range *rosContainerQueries {
 		mapResults[q.QueryString] = &mockPromResult{err: errors.New(resourceOptimizationError)}
 	}
-	err = GenerateReports(fakeCR, fakeDirCfg, fakeCollector)
+	_, err = GenerateReports(fakeCR, fakeDirCfg, fakeCollector, nil)
 	if !strings.Contains(err.Error(), resourceOptimizationError) {
 		t.Errorf("GenerateReports %s was expected, got %v", resourceOptimizationError, err)
 	}
@@ -543,7 +543,7 @@ func TestGenerateReportsNoNodeData(t *testing.T) {
 		},
 		TimeSeries: &copyfakeTimeRange,
 	}
-	if err := GenerateReports(fakeCR, fakeDirCfg, fakeCollector); err != nil && err != ErrNoData {
+	if _, err := GenerateReports(fakeCR, fakeDirCfg, fakeCollector, nil); err != nil && err != ErrNoData {
 		t.Errorf("Failed to generate reports: %v", err)
 	}
 	filelist, err := os.ReadDir(filepath.Join("test_files", "test_reports"))
@@ -583,7 +583,7 @@ func TestGenerateReportsWriteErrors(t *testing.T) {
 	}
 
 	// should fail when trying to write reports
-	err := GenerateReports(fakeCR, badDirCfg, fakeCollector)
+	_, err := GenerateReports(fakeCR, badDirCfg, fakeCollector, nil)
 	if err == nil {
 		t.Error("expected write error but got none")
 	}

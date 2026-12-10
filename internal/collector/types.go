@@ -51,6 +51,9 @@ func newNodeRow(ts *promv1.Range) nodeRow           { return nodeRow{dateTimes: 
 func newPodRow(ts *promv1.Range) podRow             { return podRow{dateTimes: newDates(ts)} }
 func newStorageRow(ts *promv1.Range) storageRow     { return storageRow{dateTimes: newDates(ts)} }
 func newVMRow(ts *promv1.Range) vmRow               { return vmRow{dateTimes: newDates(ts)} }
+func newOpenStackInstanceRow(ts *promv1.Range) openstackInstanceRow {
+	return openstackInstanceRow{dateTimes: newDates(ts)}
+}
 func newNvidiaGpuRow(ts *promv1.Range) nvidiaGpuRow { return nvidiaGpuRow{dateTimes: newDates(ts)} }
 func newROSContainerRow(ts *promv1.Range) rosContainerRow {
 	return rosContainerRow{dateTimes: newDates(ts)}
@@ -375,6 +378,91 @@ func (row vmRow) csvRow() []string {
 }
 
 func (row vmRow) string() string { return strings.Join(row.csvRow(), ",") }
+
+// openstackInstanceRow is a row of the OpenStack instance usage report (ceilometer metrics).
+type openstackInstanceRow struct {
+	*dateTimes
+	InstanceID               string `mapstructure:"instance_id"`
+	InstanceName             string `mapstructure:"instance_name"`
+	ProjectID                string `mapstructure:"project_id"`
+	ProjectName              string `mapstructure:"project_name"`
+	UserID                   string `mapstructure:"user_id"`
+	UserName                 string `mapstructure:"user_name"`
+	ComputeHost              string `mapstructure:"compute_host"`
+	FlavorName               string `mapstructure:"flavor_name"`
+	UptimeSeconds            string `mapstructure:"instance_uptime_seconds"`
+	VCPUs                    string `mapstructure:"vcpus"`
+	VCPUSeconds              string `mapstructure:"vcpu_seconds"`
+	CPUUsageSeconds          string `mapstructure:"cpu_usage_seconds"`
+	MemoryBytes              string `mapstructure:"memory_bytes"`
+	MemoryByteSeconds        string `mapstructure:"memory_byte_seconds"`
+	MemoryUsageByteSeconds   string `mapstructure:"memory_usage_byte_seconds"`
+	RootDiskBytes            string `mapstructure:"root_disk_bytes"`
+	RootDiskByteSeconds      string `mapstructure:"root_disk_byte_seconds"`
+	EphemeralDiskBytes       string `mapstructure:"ephemeral_disk_bytes"`
+	EphemeralDiskByteSeconds string `mapstructure:"ephemeral_disk_byte_seconds"`
+	InstanceLabels           string `mapstructure:"instance_labels"`
+}
+
+func (openstackInstanceRow) csvHeader() []string {
+	return []string{
+		"report_period_start",
+		"report_period_end",
+		"interval_start",
+		"interval_end",
+		"instance_id",
+		"instance_name",
+		"project_id",
+		"project_name",
+		"user_id",
+		"user_name",
+		"compute_host",
+		"flavor_name",
+		"instance_uptime_seconds",
+		"vcpus",
+		"vcpu_seconds",
+		"cpu_usage_seconds",
+		"memory_bytes",
+		"memory_byte_seconds",
+		"memory_usage_byte_seconds",
+		"root_disk_bytes",
+		"root_disk_byte_seconds",
+		"ephemeral_disk_bytes",
+		"ephemeral_disk_byte_seconds",
+		"instance_labels",
+	}
+}
+
+func (row openstackInstanceRow) csvRow() []string {
+	return []string{
+		row.ReportPeriodStart,
+		row.ReportPeriodEnd,
+		row.IntervalStart,
+		row.IntervalEnd,
+		row.InstanceID,
+		row.InstanceName,
+		row.ProjectID,
+		row.ProjectName,
+		row.UserID,
+		row.UserName,
+		row.ComputeHost,
+		row.FlavorName,
+		row.UptimeSeconds,
+		row.VCPUs,
+		row.VCPUSeconds,
+		row.CPUUsageSeconds,
+		row.MemoryBytes,
+		row.MemoryByteSeconds,
+		row.MemoryUsageByteSeconds,
+		row.RootDiskBytes,
+		row.RootDiskByteSeconds,
+		row.EphemeralDiskBytes,
+		row.EphemeralDiskByteSeconds,
+		row.InstanceLabels,
+	}
+}
+
+func (row openstackInstanceRow) string() string { return strings.Join(row.csvRow(), ",") }
 
 type nvidiaGpuRow struct {
 	*dateTimes
