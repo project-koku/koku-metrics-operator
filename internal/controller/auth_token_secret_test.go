@@ -21,7 +21,7 @@ import (
 var _ = Describe("Token authentication against a custom api_url", func() {
 	const (
 		tokenSecretName = "koku-admin-token"
-		customAPIURL    = "http://on-prem-koku.example.com:8000"
+		customAPIURL    = "https://on-prem-koku.example.com:8000"
 	)
 
 	var (
@@ -41,6 +41,17 @@ var _ = Describe("Token authentication against a custom api_url", func() {
 
 	AfterEach(func() {
 		deleteObject(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: tokenSecretName, Namespace: namespace}})
+	})
+
+	It("rejects insecure or invalid custom destinations before reading the token", func() {
+		cr.Status.Authentication.AuthenticationSecretName = tokenSecretName
+		for _, endpoint := range []string{"http://example.org", "https:///path", "https://user@example.org", "https://:443"} {
+			cr.Status.APIURL = endpoint
+			authCfg.BearerTokenString = "previous"
+			Expect(r.setAuthentication(ctx, authCfg, cr, types.NamespacedName{Namespace: namespace})).To(MatchError(ContainSubstring("HTTPS")))
+			Expect(authCfg.BearerTokenString).To(BeEmpty())
+			Expect(*cr.Status.Authentication.AuthenticationCredentialsFound).To(BeFalse())
+		}
 	})
 
 	It("uses the bearer token from the authentication secret", func() {

@@ -477,6 +477,31 @@ func TestSetPrometheusConnection(t *testing.T) {
 	}
 }
 
+func TestGetPromConnRetriesFailedReconfiguration(t *testing.T) {
+	c := NewPromCollector("")
+	cr := &metricscfgv1beta1.MetricsConfig{}
+	cr.Spec.PrometheusConfig.SvcAddress = promSvcAddress
+	configure := func(spec *metricscfgv1beta1.PrometheusSpec, c *PrometheusCollector) error {
+		c.PromCfg = &PrometheusConfig{Address: spec.SvcAddress}
+		return nil
+	}
+	connect := func() error {
+		return c.GetPromConn(cr, configure, SetPrometheusConnection, func(*PrometheusCollector) error { return nil })
+	}
+	if err := connect(); err != nil {
+		t.Fatal(err)
+	}
+	cr.Spec.PrometheusConfig.SvcAddress = "%invalid"
+	for i := 0; i < 2; i++ {
+		if err := connect(); err == nil {
+			t.Error("accepted invalid endpoint on retry")
+		}
+		if c.PromConn != nil || cr.Status.Prometheus.PrometheusConnected {
+			t.Error("kept stale primary connection")
+		}
+	}
+}
+
 func TestGetPromConn(t *testing.T) {
 	getPromConnTests := []struct {
 		name         string
@@ -567,7 +592,12 @@ func TestGetPromConn(t *testing.T) {
 
 				serviceaccountPath: serviceaccountPath,
 			}
-			err := c.GetPromConn(cr, SetPrometheusConfig, SetPrometheusConnection, TestPrometheusConnection)
+			c.lastSpec = cr.Spec.PrometheusConfig.DeepCopy()
+			setter := SetPrometheusConnection
+			if tt.createTokCrt {
+				setter = func(c *PrometheusCollector) error { c.PromConn = tt.con; return nil }
+			}
+			err := c.GetPromConn(cr, SetPrometheusConfig, setter, TestPrometheusConnection)
 			if tt.wantedError == nil && err != nil {
 				t.Errorf("%s got unexpected error: %v", tt.name, err)
 			}

@@ -73,13 +73,11 @@ var (
 		"cost:pod_labels":               "kube_pod_labels{namespace!='',pod!=''} * on(pod, namespace) group_left max by (pod, namespace) (kube_pod_status_phase{phase='Running'})",
 
 		// openstack (ceilometer) instance metrics queries, reported in the openstack instance usage report
-		// compute_host prefers fqdn (RHOSO) and falls back to publisher (devstack);
-		// instance_name drops the ":instance-<id>" suffix ceilometer appends to the display name.
 		// compute_host prefers fqdn (RHOSO) and falls back to publisher (devstack); project_display prefers the
 		// project name and falls back to its id; instance_name drops the ":instance-<id>" suffix ceilometer appends.
 		"osp:instance_info": "label_replace(label_replace(label_replace(label_replace(label_replace(group by (" + ospInfoLabels + ") (last_over_time(" + ospInfoSelector + ospGapWindow + ")), " +
-			"\"compute_host\", \"$1\", \"" + ospLabelHostFQDN + "\", \"(.+)\"), " +
 			"\"compute_host\", \"$1\", \"" + ospLabelHostPublisher + "\", \"(.+)\"), " +
+			"\"compute_host\", \"$1\", \"" + ospLabelHostFQDN + "\", \"(.+)\"), " +
 			"\"" + ospLabelInstanceName + "\", \"$1\", \"" + ospLabelInstanceName + "\", \"(.+):instance-[^:]+\"), " +
 			"\"project_display\", \"$1\", \"" + ospLabelProjectID + "\", \"(.+)\"), " +
 			"\"project_display\", \"$1\", \"" + ospLabelProjectName + "\", \"(.+)\")",
@@ -677,26 +675,6 @@ var (
 			RowKey: ospRowKey,
 		},
 		query{
-			Name:        "osp_vm_cpu_request_sockets",
-			QueryString: QueryMap["osp:instance_vcpus"],
-			QueryValue: &saveQueryValue{
-				ValName:         "vm_cpu_request_sockets",
-				Method:          "max",
-				TransformedName: "vm_cpu_request_socket_seconds",
-			},
-			RowKey: ospRowKey,
-		},
-		query{
-			Name:        "osp_vm_cpu_request_threads",
-			QueryString: QueryMap["osp:instance_vcpus"],
-			QueryValue: &saveQueryValue{
-				ValName:         "vm_cpu_request_threads",
-				Method:          "max",
-				TransformedName: "vm_cpu_request_thread_seconds",
-			},
-			RowKey: ospRowKey,
-		},
-		query{
 			Name:        "osp_vm_cpu_usage",
 			QueryString: QueryMap["osp:instance_cpu_usage"],
 			QueryValue: &saveQueryValue{
@@ -731,7 +709,7 @@ var (
 			QueryString: QueryMap["osp:instance_memory_usage_bytes"],
 			QueryValue: &saveQueryValue{
 				ValName:         "vm_memory_usage_bytes",
-				Method:          "max",
+				Method:          "sum",
 				TransformedName: "vm_memory_usage_byte_seconds",
 			},
 			RowKey: ospRowKey,

@@ -177,10 +177,12 @@ func (in *CostManagementMetricsConfigSpec) DeepCopyInto(out *CostManagementMetri
 	out.Packaging = in.Packaging
 	in.Upload.DeepCopyInto(&out.Upload)
 	in.PrometheusConfig.DeepCopyInto(&out.PrometheusConfig)
-	if in.OpenStackPrometheusConfig != nil {
-		in, out := &in.OpenStackPrometheusConfig, &out.OpenStackPrometheusConfig
-		*out = new(OpenStackPrometheusSpec)
-		(*in).DeepCopyInto(*out)
+	if in.OpenStackPrometheusConfigs != nil {
+		in, out := &in.OpenStackPrometheusConfigs, &out.OpenStackPrometheusConfigs
+		*out = make([]OpenStackPrometheusSpec, len(*in))
+		for i := range *in {
+			(*in)[i].DeepCopyInto(&(*out)[i])
+		}
 	}
 	in.Source.DeepCopyInto(&out.Source)
 	if in.VolumeClaimTemplate != nil {
@@ -207,10 +209,12 @@ func (in *CostManagementMetricsConfigStatus) DeepCopyInto(out *CostManagementMet
 	in.Packaging.DeepCopyInto(&out.Packaging)
 	in.Upload.DeepCopyInto(&out.Upload)
 	in.Prometheus.DeepCopyInto(&out.Prometheus)
-	if in.OpenStackPrometheus != nil {
-		in, out := &in.OpenStackPrometheus, &out.OpenStackPrometheus
-		*out = new(OpenStackPrometheusStatus)
-		(*in).DeepCopyInto(*out)
+	if in.OpenStackPrometheusConfigs != nil {
+		in, out := &in.OpenStackPrometheusConfigs, &out.OpenStackPrometheusConfigs
+		*out = make([]OpenStackPrometheusStatus, len(*in))
+		for i := range *in {
+			(*in)[i].DeepCopyInto(&(*out)[i])
+		}
 	}
 	out.Reports = in.Reports
 	in.Source.DeepCopyInto(&out.Source)

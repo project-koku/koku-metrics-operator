@@ -15,10 +15,14 @@ import (
 
 // fakeSourcesAPI is a minimal in-memory Sources API that records requests.
 type fakeSourcesAPI struct {
-	sourceTypes map[string]string // name -> id
-	sources     []SourceItem
-	requests    []*http.Request
-	posted      []map[string]string
+	sourceTypes             map[string]string // name -> id
+	sources                 []SourceItem
+	requests                []*http.Request
+	posted                  []map[string]string
+	applications            []map[string]string
+	failApplicationPost     bool
+	applicationListOverride any
+	appTypeID               string
 }
 
 func (f *fakeSourcesAPI) respond(body any) (*http.Response, error) {
@@ -37,7 +41,7 @@ func (f *fakeSourcesAPI) Do(req *http.Request) (*http.Response, error) {
 		}
 		return f.respond(map[string]any{"meta": map[string]int{"count": len(data)}, "data": data})
 	case strings.HasSuffix(req.URL.Path, ApplicationTypesEndpoint):
-		return f.respond(map[string]any{"meta": map[string]int{"count": 1}, "data": []ApplicationTypeDataItem{{ID: "0", Name: CostManagementAppType}}})
+		return f.respond(map[string]any{"meta": map[string]int{"count": 1}, "data": []ApplicationTypeDataItem{{ID: f.appTypeID, Name: CostManagementAppType}}})
 	case strings.HasSuffix(req.URL.Path, SourcesEndpoint) && req.Method == "GET":
 		data := []SourceItem{}
 		for _, s := range f.sources {
@@ -60,22 +64,38 @@ func (f *fakeSourcesAPI) Do(req *http.Request) (*http.Response, error) {
 		item := SourceItem{ID: "10", Name: values["name"], SourceTypeID: values["source_type_id"], SourceRef: values["source_ref"]}
 		f.sources = append(f.sources, item)
 		return f.respond(item)
-	case strings.HasSuffix(req.URL.Path, ApplicationsEndpoint):
+	case strings.HasSuffix(req.URL.Path, "/applications") && req.Method == http.MethodGet:
+		if f.applicationListOverride != nil {
+			return f.respond(f.applicationListOverride)
+		}
+		data := []map[string]string{}
+		for _, app := range f.applications {
+			if app["source_id"] == q.Get("filter[source_id]") && app["application_type_id"] == q.Get("filter[application_type_id]") {
+				data = append(data, app)
+			}
+		}
+		return f.respond(map[string]any{"meta": map[string]int{"count": len(data)}, "data": data})
+	case strings.HasSuffix(req.URL.Path, ApplicationsEndpoint) && req.Method == http.MethodPost:
 		values := map[string]string{}
 		_ = json.NewDecoder(req.Body).Decode(&values)
 		f.posted = append(f.posted, values)
+		if f.failApplicationPost {
+			return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: http.NoBody, Request: req}, nil
+		}
+		f.applications = append(f.applications, values)
 		return f.respond(map[string]string{"id": "20"})
 	}
 	return &http.Response{StatusCode: 404, Body: io.NopCloser(strings.NewReader("{}")), Request: req}, nil
 }
 
 func newFakeSourcesAPI() *fakeSourcesAPI {
-	return &fakeSourcesAPI{sourceTypes: map[string]string{OpenShiftSourceType: "1", OpenStackSourceType: "5"}}
+	return &fakeSourcesAPI{sourceTypes: map[string]string{OpenShiftSourceType: "1", OpenStackSourceType: "5"}, appTypeID: "0"}
 }
 
 func TestSourceGetOrCreateForOpenStackExisting(t *testing.T) {
 	api := newFakeSourcesAPI()
 	api.sources = []SourceItem{{ID: "3", Name: "my-cloud", SourceTypeID: "5", SourceRef: "cloud-1"}}
+	api.applications = []map[string]string{{"source_id": "3", "application_type_id": "0"}}
 
 	// lookup by source_ref only (no name configured)
 	defined, _, err := SourceGetOrCreateFor(handler, api, OpenStackSourceRequest("", "cloud-1", false))
@@ -91,6 +111,70 @@ func TestSourceGetOrCreateForOpenStackExisting(t *testing.T) {
 	}
 	if len(api.posted) != 0 {
 		t.Errorf("no source must be created, got %v", api.posted)
+	}
+}
+
+func TestOpenStackUnassociatedReadOnly(t *testing.T) {
+	api := newFakeSourcesAPI()
+	api.sources = []SourceItem{{ID: "3", Name: "my-cloud", SourceTypeID: "5", SourceRef: "cloud-1"}}
+	api.applications = []map[string]string{
+		{"source_id": "3", "application_type_id": "9"},
+		{"source_id": "4", "application_type_id": "0"},
+	}
+	defined, _, err := SourceGetOrCreateFor(handler, api, OpenStackSourceRequest("", "cloud-1", false))
+	if defined || err == nil || !strings.Contains(err.Error(), "Cost Management") || len(api.posted) != 0 {
+		t.Fatalf("expected missing association without writes, got defined=%v err=%v posts=%v", defined, err, api.posted)
+	}
+}
+
+func TestOpenStackMissingApplicationTypeID(t *testing.T) {
+	api := newFakeSourcesAPI()
+	api.appTypeID = ""
+	api.sources = []SourceItem{{ID: "3", Name: "my-cloud", SourceTypeID: "5", SourceRef: "cloud-1"}}
+	defined, _, err := SourceGetOrCreateFor(handler, api, OpenStackSourceRequest("my-cloud", "cloud-1", true))
+	if defined || err == nil || len(api.posted) != 0 {
+		t.Fatalf("expected failure without writes, got defined=%v err=%v posts=%v", defined, err, api.posted)
+	}
+}
+
+func TestOpenStackInvalidLookupDoesNotRepair(t *testing.T) {
+	for _, test := range []struct {
+		name, sourceID string
+		response       any
+	}{
+		{"missing source ID", "", nil},
+		{"missing metadata", "3", map[string]any{"data": []any{}}},
+		{"missing data", "3", map[string]any{"meta": map[string]int{"count": 0}}},
+		{"unexpected application", "3", map[string]any{"meta": map[string]int{"count": 1}, "data": []map[string]string{{"source_id": "4", "application_type_id": "0"}}}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			api := newFakeSourcesAPI()
+			api.sources = []SourceItem{{ID: test.sourceID, Name: "my-cloud", SourceTypeID: "5", SourceRef: "cloud-1"}}
+			api.applicationListOverride = test.response
+			defined, _, err := SourceGetOrCreateFor(handler, api, OpenStackSourceRequest("my-cloud", "cloud-1", true))
+			if defined || err == nil || len(api.posted) != 0 {
+				t.Fatalf("expected failure without writes, got defined=%v err=%v posts=%v", defined, err, api.posted)
+			}
+		})
+	}
+}
+
+func TestOpenStackRepairPartialCreation(t *testing.T) {
+	api := newFakeSourcesAPI()
+	req := OpenStackSourceRequest("my-cloud", "cloud-1", true)
+	api.failApplicationPost = true
+	if defined, _, err := SourceGetOrCreateFor(handler, api, req); defined || err == nil || len(api.sources) != 1 {
+		t.Fatalf("expected partial creation, got defined=%v err=%v sources=%v", defined, err, api.sources)
+	}
+	api.failApplicationPost = false
+	api.posted = nil
+	for i := 0; i < 2; i++ {
+		if defined, _, err := SourceGetOrCreateFor(handler, api, req); !defined || err != nil {
+			t.Fatalf("reconcile %d: defined=%v err=%v", i, defined, err)
+		}
+	}
+	if len(api.posted) != 1 || api.posted[0]["source_id"] != "10" || api.posted[0]["application_type_id"] != "0" {
+		t.Fatalf("expected only one application POST for the original source, got %v", api.posted)
 	}
 }
 

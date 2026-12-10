@@ -308,6 +308,9 @@ func CheckSourceExists(handler *SourceHandler, client crhchttp.HTTPClient, sourc
 		return nil, nil
 	}
 
+	if len(data.Data) != 1 || data.Data[0].ID == "" {
+		return nil, fmt.Errorf("expected a single source with an ID from Sources API")
+	}
 	return &data.Data[0], nil
 }
 
@@ -342,6 +345,9 @@ func GetApplicationTypeID(handler *SourceHandler, client crhchttp.HTTPClient) (s
 		return "", fmt.Errorf("failed to obtain the application type ID for Cost Management: %v", err)
 	}
 
+	if len(data.Data) != 1 || data.Data[0].ID == "" {
+		return "", fmt.Errorf("expected a single Cost Management application type with an ID from Sources API")
+	}
 	return data.Data[0].ID, nil
 }
 
@@ -404,6 +410,51 @@ func postApplication(handler *SourceHandler, client crhchttp.HTTPClient, source 
 	return nil
 }
 
+// A source and its application are created separately. A source alone does not
+// mean that the cloud is registered with Cost Management.
+func ensureOpenStackApplication(handler *SourceHandler, client crhchttp.HTTPClient, source *SourceItem, req SourceRequest) error {
+	appTypeID, err := GetApplicationTypeID(handler, client)
+	if err != nil {
+		return err
+	}
+	request := sourceGetReq{
+		client:   client,
+		root:     handler.APIURL + handler.Spec.SourcesAPIPath,
+		endpoint: ApplicationsEndpoint,
+		queries: map[string]string{
+			"filter[source_id]":           source.ID,
+			"filter[application_type_id]": appTypeID,
+		},
+		errKey: "checking the OpenStack source's Cost Management application",
+	}
+	body, err := request.getRequest(handler)
+	if err != nil {
+		return err
+	}
+	var result struct {
+		Meta struct{ Count *int }
+		Data []struct {
+			SourceID          string `json:"source_id"`
+			ApplicationTypeID string `json:"application_type_id"`
+		}
+	}
+	if err := json.Unmarshal(body, &result); err != nil {
+		return fmt.Errorf("failed to parse Cost Management applications response: %w", err)
+	}
+	for _, app := range result.Data {
+		if app.SourceID == source.ID && app.ApplicationTypeID == appTypeID {
+			return nil
+		}
+	}
+	if result.Meta.Count == nil || *result.Meta.Count != 0 || result.Data == nil || len(result.Data) != 0 {
+		return fmt.Errorf("unexpected Cost Management applications response for OpenStack source %s", source.ID)
+	}
+	if !req.Create {
+		return fmt.Errorf("OpenStack source for Cloud ID %s is not associated with Cost Management", req.Ref)
+	}
+	return postApplication(handler, client, source, appTypeID, req.Label)
+}
+
 // SourceCreate Creates a source with the provided name and cluster ID
 func SourceCreate(handler *SourceHandler, client crhchttp.HTTPClient, sourceTypeID string) (*SourceItem, error) {
 	return sourceCreate(handler, client, sourceTypeID, OpenShiftSourceRequest(handler))
@@ -452,6 +503,11 @@ func SourceGetOrCreateFor(handler *SourceHandler, client crhchttp.HTTPClient, re
 		return false, currentTime, err
 	}
 	if source != nil {
+		if req.TypeName == OpenStackSourceType {
+			if err := ensureOpenStackApplication(handler, client, source, req); err != nil {
+				return false, currentTime, err
+			}
+		}
 		return true, metav1.Now(), nil
 	}
 	log.Info("create source = " + strconv.FormatBool(req.Create))
@@ -465,7 +521,7 @@ func SourceGetOrCreateFor(handler *SourceHandler, client crhchttp.HTTPClient, re
 		return false, metav1.Now(), fmt.Errorf("%s", msg)
 	}
 	if req.Name == "" {
-		return false, metav1.Now(), fmt.Errorf("%s A source name is required to create it.", msg)
+		return false, metav1.Now(), fmt.Errorf("%s A source name is required to create it", msg)
 	}
 	log.Info(msg)
 

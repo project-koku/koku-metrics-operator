@@ -102,7 +102,7 @@ type AuthenticationSpec struct {
 	// Valid values are:
 	// - "basic" (deprecated) : Enables authentication using user and password from authentication secret.
 	// - "service-account" : Enables authentication using client_id and client_secret from the secret containing service account information.
-	// - "token" (default): Uses cluster token for authentication.
+	// - "token" (default): Uses the cluster pull-secret token for Red Hat endpoints or the named token from the named Secret for a custom HTTPS api_url.
 	// +kubebuilder:default="token"
 	AuthType AuthenticationType `json:"type"`
 
@@ -237,7 +237,7 @@ type OpenStackPrometheusSpec struct {
 
 	// CloudID identifies this OpenStack cloud in cost management. OpenStack reports are uploaded in their own
 	// payload using this value as the manifest cluster_id, so it must match the source_ref of the OpenStack
-	// integration created in cost management.
+	// integration created in cost management. It must differ from the OpenShift cluster ID.
 	// +kubebuilder:validation:MinLength=1
 	CloudID string `json:"cloud_id"`
 
@@ -309,7 +309,8 @@ type CostManagementMetricsConfigSpec struct {
 	// APIURL is the base URL for Cost Management API and Ingress interaction.
 	// Override this to target a non-Red Hat Cost Management deployment (for example an
 	// on-prem Ingress/API endpoint). Leave unset to use Red Hat hosted Cost Management.
-	// Custom api_url values require authentication.type=service-account.
+	// For a custom api_url use service-account authentication, or HTTPS with token authentication
+	// and authentication.secret_name referencing a Secret with a token key.
 	// The default is `https://console.redhat.com`.
 	// +kubebuilder:default=`https://console.redhat.com`
 	APIURL string `json:"api_url,omitempty"`
@@ -326,10 +327,12 @@ type CostManagementMetricsConfigSpec struct {
 	// PrometheusConfig is a field of CostManagementMetricsConfig to represent the configuration of Prometheus connection.
 	PrometheusConfig PrometheusSpec `json:"prometheus_config"`
 
-	// OpenStackPrometheusConfig optionally configures a second Prometheus holding RHOSO ceilometer metrics.
-	// When set, OpenStack instance usage is collected and uploaded in a separate payload identified by cloud_id.
+	// OpenStackPrometheusConfigs configures the telemetry Prometheus of each OpenStack cloud running on the
+	// cluster. Every entry must have a unique cloud_id and is uploaded as its own payload.
 	// +optional
-	OpenStackPrometheusConfig *OpenStackPrometheusSpec `json:"openstack_prometheus_config,omitempty"`
+	// +listType=map
+	// +listMapKey=cloud_id
+	OpenStackPrometheusConfigs []OpenStackPrometheusSpec `json:"openstack_prometheus_configs,omitempty"`
 
 	// source represents the desired integration on console.redhat.com.
 	Source CloudDotRedHatSourceSpec `json:"source"`
@@ -549,6 +552,11 @@ type OpenStackPrometheusStatus struct {
 	// +optional
 	SourceError string `json:"source_error,omitempty"`
 
+	// CollectionError represents the last error collecting this cloud's metrics for an hour.
+	// A failed cloud is skipped for that hour without blocking the other clouds.
+	// +optional
+	CollectionError string `json:"collection_error,omitempty"`
+
 	// LastSourceCheckTime represents the last time the OpenStack integration was checked.
 	// +nullable
 	// +optional
@@ -611,9 +619,10 @@ type CostManagementMetricsConfigStatus struct {
 	// Prometheus represents the status of premetheus queries.
 	Prometheus PrometheusStatus `json:"prometheus,omitempty"`
 
-	// OpenStackPrometheus represents the status of the optional OpenStack telemetry Prometheus.
+	// OpenStackPrometheusConfigs reports the status of each configured OpenStack cloud.
 	// +optional
-	OpenStackPrometheus *OpenStackPrometheusStatus `json:"openstack_prometheus,omitempty"`
+	// +listType=atomic
+	OpenStackPrometheusConfigs []OpenStackPrometheusStatus `json:"openstack_prometheus_configs,omitempty"`
 
 	// Reports represents the status of report generation.
 	Reports ReportsStatus `json:"reports,omitempty"`

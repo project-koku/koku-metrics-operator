@@ -33,8 +33,6 @@ const (
 var MaxRetries int = 5
 
 var (
-	ps *metricscfgv1beta1.PrometheusSpec
-
 	pollingCtxTimeout = 15 * time.Second
 
 	certKey  = "service-ca.crt"
@@ -72,6 +70,10 @@ type PrometheusConfig struct {
 	CAFile string
 	// CA is an inline PEM encoded CA bundle. Takes precedence over CAFile when set.
 	CA string
+	// SkipTLS is only honored for unauthenticated OpenStack telemetry.
+	SkipTLS bool
+	// OpenStack telemetry must not redirect requests away from the validated service.
+	rejectRedirects bool
 }
 
 func getBearerToken(tokenFile string) (config.Secret, error) {
@@ -162,20 +164,22 @@ type PrometheusConnectionSetter func(c *PrometheusCollector) error
 func SetPrometheusConnection(c *PrometheusCollector) error {
 	cfg := c.PromCfg
 	promconf := config.HTTPClientConfig{
-		BearerToken: cfg.BearerToken,
+		BearerToken:     cfg.BearerToken,
+		FollowRedirects: !cfg.rejectRedirects,
 	}
+	promconf.TLSConfig.InsecureSkipVerify = cfg.SkipTLS && cfg.BearerToken == ""
 	if cfg.CA != "" {
 		promconf.TLSConfig.CA = cfg.CA
 	} else {
 		promconf.TLSConfig.CAFile = cfg.CAFile
 	}
-	roundTripper, err := config.NewRoundTripperFromConfig(promconf, "promconf")
+	httpClient, err := config.NewClientFromConfig(promconf, "promconf")
 	if err != nil {
-		return fmt.Errorf("cannot create roundTripper: %v", err)
+		return fmt.Errorf("cannot create Prometheus HTTP client: %w", err)
 	}
 	client, err := promapi.NewClient(promapi.Config{
-		Address:      cfg.Address,
-		RoundTripper: roundTripper,
+		Address: cfg.Address,
+		Client:  httpClient,
 	})
 	if err != nil {
 		return fmt.Errorf("cannot create prometheus client: %v", err)
@@ -206,6 +210,7 @@ type PrometheusCollector struct {
 	ContextTimeout time.Duration
 
 	serviceaccountPath string
+	lastSpec           *metricscfgv1beta1.PrometheusSpec
 
 	// lastOpenStackSpec caches the last OpenStack Prometheus spec (and CA) used to configure this collector.
 	lastOpenStackSpec *metricscfgv1beta1.OpenStackPrometheusSpec
@@ -231,22 +236,21 @@ func (c *PrometheusCollector) GetPromConn(
 	log := log.WithName("GetPromConn")
 	var err error
 
-	updated := true
-	if ps != nil {
-		updated = !reflect.DeepEqual(*ps, cr.Spec.PrometheusConfig)
-	}
-	ps = cr.Spec.PrometheusConfig.DeepCopy()
-
-	if updated || c.PromCfg == nil || !cr.Status.Prometheus.PrometheusConfigured {
+	config := &cr.Spec.PrometheusConfig
+	if !reflect.DeepEqual(c.lastSpec, config) || c.PromCfg == nil || !cr.Status.Prometheus.PrometheusConfigured {
+		c.PromCfg, c.PromConn = nil, nil
+		cr.Status.Prometheus.PrometheusConnected = false
 		log.Info("getting prometheus configuration")
-		err = pcfgs(&cr.Spec.PrometheusConfig, c)
+		err = pcfgs(config, c)
 		statusHelper(cr, statusConfiguration, err)
 		if err != nil {
 			return fmt.Errorf("cannot get prometheus configuration: %v", err)
 		}
+		c.lastSpec = config.DeepCopy()
 	}
 
-	if updated || c.PromConn == nil || !cr.Status.Prometheus.PrometheusConnected {
+	if c.PromConn == nil || !cr.Status.Prometheus.PrometheusConnected {
+		c.PromConn = nil
 		log.Info("getting prometheus connection")
 		err = pcs(c)
 		statusHelper(cr, statusConfiguration, err)
@@ -390,18 +394,15 @@ func SetOpenStackPrometheusConfig(spec *metricscfgv1beta1.OpenStackPrometheusSpe
 	}
 	skipTLS := spec.SkipTLSVerification != nil && *spec.SkipTLSVerification
 	c.PromCfg = &PrometheusConfig{
-		Address: spec.SvcAddress,
-		CA:      caPEM,
-		SkipTLS: skipTLS,
+		Address:         spec.SvcAddress,
+		CA:              caPEM,
+		SkipTLS:         skipTLS,
+		rejectRedirects: true,
 	}
 	return nil
 }
 
-func openStackStatusHelper(cr *metricscfgv1beta1.MetricsConfig, status int, err error) {
-	if cr.Status.OpenStackPrometheus == nil {
-		cr.Status.OpenStackPrometheus = &metricscfgv1beta1.OpenStackPrometheusStatus{}
-	}
-	st := cr.Status.OpenStackPrometheus
+func openStackStatusHelper(st *metricscfgv1beta1.OpenStackPrometheusStatus, status int, err error) {
 	switch status {
 	case statusConfiguration:
 		st.PrometheusConfigured = err == nil
@@ -418,52 +419,53 @@ func openStackStatusHelper(cr *metricscfgv1beta1.MetricsConfig, status int, err 
 	}
 }
 
-// GetOpenStackPromConn configures, connects and tests the OpenStack telemetry Prometheus connection.
-// Change detection is kept on the collector itself so it is independent of the primary connection.
+// GetOpenStackPromConn configures, connects and tests the connection to one OpenStack cloud's telemetry
+// Prometheus. Change detection is kept on the collector itself, so each cloud's collector is independent.
 func (c *PrometheusCollector) GetOpenStackPromConn(
-	cr *metricscfgv1beta1.MetricsConfig,
+	spec *metricscfgv1beta1.OpenStackPrometheusSpec,
+	st *metricscfgv1beta1.OpenStackPrometheusStatus,
 	caPEM string,
 	pcfgs OpenStackPrometheusConfigurationSetter,
 	pcs PrometheusConnectionSetter,
 	pct PrometheusConnectionTester,
 ) error {
 	log := log.WithName("GetOpenStackPromConn")
-	spec := cr.Spec.OpenStackPrometheusConfig
 	if spec == nil {
 		return fmt.Errorf("openstack prometheus is not configured")
 	}
 
 	updated := c.lastOpenStackSpec == nil || !reflect.DeepEqual(*c.lastOpenStackSpec, *spec) || c.lastOpenStackCA != caPEM
-	c.lastOpenStackSpec = spec.DeepCopy()
-	c.lastOpenStackCA = caPEM
-
-	st := cr.Status.OpenStackPrometheus
-	if updated || c.PromCfg == nil || st == nil || !st.PrometheusConfigured {
-		log.Info("getting openstack prometheus configuration")
+	if updated || c.PromCfg == nil || !st.PrometheusConfigured {
+		c.PromCfg, c.PromConn = nil, nil
+		st.PrometheusConnected = false
+		log.Info("getting openstack prometheus configuration", "cloud_id", spec.CloudID)
 		err := pcfgs(spec, caPEM, c)
-		openStackStatusHelper(cr, statusConfiguration, err)
+		openStackStatusHelper(st, statusConfiguration, err)
 		if err != nil {
 			return fmt.Errorf("cannot get openstack prometheus configuration: %v", err)
 		}
-		cr.Status.OpenStackPrometheus.SvcAddress = spec.SvcAddress
-		cr.Status.OpenStackPrometheus.CloudID = spec.CloudID
+		c.lastOpenStackSpec = spec.DeepCopy()
+		c.lastOpenStackCA = caPEM
+		st.SvcAddress = spec.SvcAddress
+		st.CloudID = spec.CloudID
 	}
 
-	if updated || c.PromConn == nil || !cr.Status.OpenStackPrometheus.PrometheusConnected {
-		log.Info("getting openstack prometheus connection")
+	if c.PromConn == nil || !st.PrometheusConnected {
+		c.PromConn = nil
+		log.Info("getting openstack prometheus connection", "cloud_id", spec.CloudID)
 		err := pcs(c)
-		openStackStatusHelper(cr, statusConfiguration, err)
+		openStackStatusHelper(st, statusConfiguration, err)
 		if err != nil {
 			return err
 		}
 	}
 
-	log.Info("testing the ability to query openstack prometheus")
+	log.Info("testing the ability to query openstack prometheus", "cloud_id", spec.CloudID)
 	err := pct(c)
-	openStackStatusHelper(cr, statusConnection, err)
+	openStackStatusHelper(st, statusConnection, err)
 	if err != nil {
 		return fmt.Errorf("openstack prometheus test query failed: %v", err)
 	}
-	log.Info("openstack prometheus test query succeeded")
+	log.Info("openstack prometheus test query succeeded", "cloud_id", spec.CloudID)
 	return nil
 }
