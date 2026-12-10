@@ -19,6 +19,11 @@ The Cost Management Metrics Operator (`costmanagement-metrics-operator`) collect
 * PersistentVolumeClaim (PVC) configuration: The CostManagementMetricsConfig CR can accept a PVC definition and the operator will create and mount the PVC. If one is not provided, a default PVC will be created.
 * Restricted network installation: this operator can function on a restricted network. In this mode, the operator stores the packaged reports for manual retrieval.
 
+## New in v4.5.2:
+* Updated Go to 1.27.
+* Updated UBI base images to 9.9 to address gcc/libgcc security vulnerabilities.
+* Updated dependencies to address security vulnerabilities.
+
 ## New in v4.5.1:
 * Updated dependencies and base images to address security vulnerabilities (openssl, glibc, pcre2, ca-certificates).
 
