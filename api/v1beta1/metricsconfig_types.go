@@ -317,10 +317,12 @@ type CostManagementMetricsConfigSpec struct {
 	// PrometheusConfig is a field of CostManagementMetricsConfig to represent the configuration of Prometheus connection.
 	PrometheusConfig PrometheusSpec `json:"prometheus_config"`
 
-	// OpenStackPrometheusConfig optionally configures a second Prometheus holding RHOSO ceilometer metrics.
-	// When set, OpenStack instance usage is collected and uploaded in a separate payload identified by cloud_id.
+	// OpenStackPrometheusConfigs configures the telemetry Prometheus of each OpenStack cloud running on the
+	// cluster. Every entry must have a unique cloud_id and is uploaded as its own payload.
 	// +optional
-	OpenStackPrometheusConfig *OpenStackPrometheusSpec `json:"openstack_prometheus_config,omitempty"`
+	// +listType=map
+	// +listMapKey=cloud_id
+	OpenStackPrometheusConfigs []OpenStackPrometheusSpec `json:"openstack_prometheus_configs,omitempty"`
 
 	// source represents the desired integration on console.redhat.com.
 	Source CloudDotRedHatSourceSpec `json:"source"`
@@ -537,6 +539,11 @@ type OpenStackPrometheusStatus struct {
 	// +optional
 	SourceError string `json:"source_error,omitempty"`
 
+	// CollectionError represents the last error collecting this cloud's metrics for an hour.
+	// A failed cloud is skipped for that hour without blocking the other clouds.
+	// +optional
+	CollectionError string `json:"collection_error,omitempty"`
+
 	// LastSourceCheckTime represents the last time the OpenStack integration was checked.
 	// +nullable
 	// +optional
@@ -599,9 +606,10 @@ type CostManagementMetricsConfigStatus struct {
 	// Prometheus represents the status of premetheus queries.
 	Prometheus PrometheusStatus `json:"prometheus,omitempty"`
 
-	// OpenStackPrometheus represents the status of the optional OpenStack telemetry Prometheus.
+	// OpenStackPrometheusConfigs reports the status of each configured OpenStack cloud.
 	// +optional
-	OpenStackPrometheus *OpenStackPrometheusStatus `json:"openstack_prometheus,omitempty"`
+	// +listType=atomic
+	OpenStackPrometheusConfigs []OpenStackPrometheusStatus `json:"openstack_prometheus_configs,omitempty"`
 
 	// Reports represents the status of report generation.
 	Reports ReportsStatus `json:"reports,omitempty"`

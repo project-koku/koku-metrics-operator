@@ -26,6 +26,7 @@ import (
 	logr "sigs.k8s.io/controller-runtime/pkg/log"
 
 	metricscfgv1beta1 "github.com/project-koku/koku-metrics-operator/api/v1beta1"
+	"github.com/project-koku/koku-metrics-operator/internal/cloudid"
 	"github.com/project-koku/koku-metrics-operator/internal/dirconfig"
 	"github.com/project-koku/koku-metrics-operator/internal/strset"
 )
@@ -104,12 +105,12 @@ type manifestInfo struct {
 }
 
 // fileTracker groups the staged CSV files. costfiles, rosfiles and allfiles (cost + ros) belong to the
-// OpenShift payload; ospfiles are OpenStack reports that go into a separate payload.
+// OpenShift payload; ospfiles are OpenStack reports grouped by cloud token, each cloud getting its own payload.
 type fileTracker struct {
 	costfiles map[int]string
 	rosfiles  map[int]string
 	allfiles  map[int]string
-	ospfiles  map[int]string
+	ospfiles  map[string]map[int]string
 }
 
 func newFileTracker() fileTracker {
@@ -117,7 +118,7 @@ func newFileTracker() fileTracker {
 		costfiles: make(map[int]string, 4),
 		rosfiles:  make(map[int]string, 1),
 		allfiles:  make(map[int]string, 5),
-		ospfiles:  make(map[int]string, 1),
+		ospfiles:  make(map[string]map[int]string, 1),
 	}
 }
 
@@ -177,8 +178,11 @@ func (p *FilePackager) buildLocalCSVFileList(fileList []os.FileInfo, stagingDire
 			continue
 		}
 		csvFilePath := filepath.Join(stagingDirectory, file.Name())
-		if strings.Contains(file.Name(), openstackFileMarker) {
-			tracker.ospfiles[idx] = csvFilePath
+		if token, ok := openStackFileToken(file.Name()); ok {
+			if tracker.ospfiles[token] == nil {
+				tracker.ospfiles[token] = make(map[int]string, 1)
+			}
+			tracker.ospfiles[token][idx] = csvFilePath
 			continue
 		}
 		if strings.Contains(file.Name(), "ros-openshift") {
@@ -225,15 +229,33 @@ func (p *FilePackager) getManifest(archiveFiles fileTracker, filePath string, cr
 		p.start, p.end, filepath.Join(filePath, "manifest.json"), cr)
 }
 
-// OpenStackCloudID returns the identifier used as cluster_id for OpenStack payloads.
-func OpenStackCloudID(cr *metricscfgv1beta1.MetricsConfig) string {
-	if cr.Spec.OpenStackPrometheusConfig != nil && cr.Spec.OpenStackPrometheusConfig.CloudID != "" {
-		return cr.Spec.OpenStackPrometheusConfig.CloudID
+// openStackFileToken returns the cloud token embedded in an OpenStack report filename, e.g.
+// cm-openstack-sno-a-instance-usage-202611.csv -> "sno-a".
+func openStackFileToken(name string) (string, bool) {
+	// staged filenames are prefixed with the package UUID, so the marker can appear anywhere in the name
+	idx := strings.Index(name, openstackFileMarker)
+	if idx < 0 {
+		return "", false
 	}
-	if cr.Status.OpenStackPrometheus != nil {
-		return cr.Status.OpenStackPrometheus.CloudID
+	rest := name[idx+len(openstackFileMarker):]
+	for _, suffix := range []string{"-instance-usage-", "-vm-usage-"} {
+		if idx := strings.Index(rest, suffix); idx > 0 {
+			return rest[:idx], true
+		}
 	}
-	return ""
+	return "", false
+}
+
+// OpenStackCloudIDsByToken maps each configured OpenStack cloud's report filename token to its cloud_id.
+func OpenStackCloudIDsByToken(cr *metricscfgv1beta1.MetricsConfig) map[string]string {
+	ids := make(map[string]string, len(cr.Spec.OpenStackPrometheusConfigs))
+	for _, cloud := range cr.Spec.OpenStackPrometheusConfigs {
+		if cloud.CloudID == "" {
+			continue
+		}
+		ids[cloudid.Token(cloud.CloudID)] = cloud.CloudID
+	}
+	return ids
 }
 
 // writePackage renders the manifest and writes the tarball(s) for one payload. When split is true,
@@ -609,7 +631,7 @@ func (p *FilePackager) PackageReports(cr *metricscfgv1beta1.MetricsConfig) error
 	}
 	// get the start and end dates from the report
 	log.Info("getting the start and end intervals for the manifest")
-	var ospStart, ospEnd time.Time
+	ospIntervals := map[string][2]time.Time{}
 	for _, file := range filesToPackage {
 		absPath := filepath.Join(p.DirCfg.Staging.Path, file.Name())
 		if strings.Contains(file.Name(), "cm-openshift-pod") || (p.start.IsZero() && strings.Contains(file.Name(), "ros-openshift")) {
@@ -617,17 +639,19 @@ func (p *FilePackager) PackageReports(cr *metricscfgv1beta1.MetricsConfig) error
 				return fmt.Errorf("PackageReports: %v", err)
 			}
 		}
-		if strings.Contains(file.Name(), openstackFileMarker) {
+		if token, ok := openStackFileToken(file.Name()); ok {
 			start, end, err := readStartEnd(absPath)
 			if err != nil {
 				return fmt.Errorf("PackageReports: %v", err)
 			}
-			if ospStart.IsZero() || start.Before(ospStart) {
-				ospStart = start
+			interval := ospIntervals[token]
+			if interval[0].IsZero() || start.Before(interval[0]) {
+				interval[0] = start
 			}
-			if end.After(ospEnd) {
-				ospEnd = end
+			if end.After(interval[1]) {
+				interval[1] = end
 			}
+			ospIntervals[token] = interval
 		}
 	}
 
@@ -648,15 +672,27 @@ func (p *FilePackager) PackageReports(cr *metricscfgv1beta1.MetricsConfig) error
 		}
 	}
 
-	// OpenStack payload: separate manifest so cost management routes it to the OpenStack integration
+	// OpenStack payloads: one manifest per cloud so cost management routes each to its own integration
 	if len(tracker.ospfiles) > 0 {
-		cloudID := OpenStackCloudID(cr)
-		if cloudID == "" {
-			log.Info("skipping openstack reports: no openstack cloud_id configured", "files", len(tracker.ospfiles))
-		} else {
-			ospManifest := p.newManifest(uuid.New().String(), cloudID, tracker.ospfiles, nil, ospStart, ospEnd,
-				filepath.Join(p.DirCfg.Staging.Path, "manifest-openstack.json"), cr)
-			if err := p.writePackage(ospManifest, filenameBase+"-openstack", tracker.ospfiles, split); err != nil {
+		cloudIDs := OpenStackCloudIDsByToken(cr)
+		tokens := make([]string, 0, len(tracker.ospfiles))
+		for token := range tracker.ospfiles {
+			tokens = append(tokens, token)
+		}
+		sort.Strings(tokens)
+		for _, token := range tokens {
+			cloudID, ok := cloudIDs[token]
+			if !ok || cloudID == "" {
+				log.Info("skipping openstack reports: no cloud_id configured for token", "token", token, "files", len(tracker.ospfiles[token]))
+				continue
+			}
+			start, end := time.Time{}, time.Time{}
+			if interval, ok := ospIntervals[token]; ok {
+				start, end = interval[0], interval[1]
+			}
+			ospManifest := p.newManifest(uuid.New().String(), cloudID, tracker.ospfiles[token], nil, start, end,
+				filepath.Join(p.DirCfg.Staging.Path, "manifest-openstack-"+token+".json"), cr)
+			if err := p.writePackage(ospManifest, filenameBase+"-openstack-"+token, tracker.ospfiles[token], split); err != nil {
 				return fmt.Errorf("PackageReports: %v", err)
 			}
 		}

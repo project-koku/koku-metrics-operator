@@ -66,7 +66,7 @@ var (
 
 	dirCfg             *dirconfig.DirectoryConfig = new(dirconfig.DirectoryConfig)
 	sourceSpec         *metricscfgv1beta1.CloudDotRedHatSourceSpec
-	ospSourceSpec      *sources.SourceRequest
+	ospSourceSpecs     map[string]*sources.SourceRequest
 	previousValidation *previousAuthValidation
 	authConfig         *crhchttp.AuthConfig
 
@@ -87,7 +87,8 @@ type MetricsConfigReconciler struct {
 	apiReader             client.Reader
 	cvClientBuilder       cv.ClusterVersionBuilder
 	promCollector         *collector.PrometheusCollector
-	ospCollector          *collector.PrometheusCollector
+	ospCollectors         map[string]*collector.PrometheusCollector
+	ospClouds             []collector.OpenStackCloud
 	initialDataCollection bool
 	SecretPath            string
 }
@@ -618,51 +619,77 @@ func setOperatorCommit(r *MetricsConfigReconciler) {
 }
 
 // checkOpenStackSource verifies (and optionally creates) the OpenStack integration identified by cloud_id.
+func openStackStatus(cr *metricscfgv1beta1.MetricsConfig, cloudID string) *metricscfgv1beta1.OpenStackPrometheusStatus {
+	for i := range cr.Status.OpenStackPrometheusConfigs {
+		if cr.Status.OpenStackPrometheusConfigs[i].CloudID == cloudID {
+			return &cr.Status.OpenStackPrometheusConfigs[i]
+		}
+	}
+	return nil
+}
+
+// checkOpenStackSource verifies (and optionally creates) the integration of every configured OpenStack cloud.
 func checkOpenStackSource(handler *sources.SourceHandler, cr *metricscfgv1beta1.MetricsConfig) {
 	log := log.WithName("checkOpenStackSource")
-	spec := cr.Spec.OpenStackPrometheusConfig
-	if spec == nil || spec.CloudID == "" {
-		ospSourceSpec = nil
+	specs := cr.Spec.OpenStackPrometheusConfigs
+	if len(specs) == 0 {
+		ospSourceSpecs = nil
 		return
 	}
-	if cr.Status.OpenStackPrometheus == nil {
-		cr.Status.OpenStackPrometheus = &metricscfgv1beta1.OpenStackPrometheusStatus{}
-	}
-	st := cr.Status.OpenStackPrometheus
-
-	req := sources.OpenStackSourceRequest(spec.SourceName, spec.CloudID, spec.CreateSource != nil && *spec.CreateSource)
-	updated := ospSourceSpec == nil || *ospSourceSpec != req
-	ospSourceSpec = &req
 
 	cycle := int64(1440)
 	if handler.Spec.CheckCycle != nil {
 		cycle = *handler.Spec.CheckCycle
 	}
-	if !updated && !st.LastSourceCheckTime.IsZero() && !checkCycle(log, cycle, st.LastSourceCheckTime, "openstack source check") {
-		return
-	}
 
-	client := crhchttp.GetClient(handler.Auth.ValidateCert)
-	st.SourceError = ""
-	defined, lastCheck, err := ospSourceGetOrCreate(handler, client, req)
-	if err != nil {
-		st.SourceError = err.Error()
-		log.Info("openstack source get or create message", "error", err)
+	requests := make(map[string]*sources.SourceRequest, len(specs))
+	for i := range specs {
+		spec := specs[i]
+		st := openStackStatus(cr, spec.CloudID)
+		if st == nil {
+			// status entries are created together with the collectors
+			continue
+		}
+		req := sources.OpenStackSourceRequest(spec.SourceName, spec.CloudID, spec.CreateSource != nil && *spec.CreateSource)
+		requests[spec.CloudID] = &req
+
+		cached := ospSourceSpecs[spec.CloudID]
+		updated := cached == nil || *cached != req
+		if !updated && !st.LastSourceCheckTime.IsZero() && !checkCycle(log, cycle, st.LastSourceCheckTime, "openstack source check") {
+			continue
+		}
+
+		client := crhchttp.GetClient(handler.Auth.ValidateCert)
+		st.SourceError = ""
+		defined, lastCheck, err := ospSourceGetOrCreate(handler, client, req)
+		if err != nil {
+			st.SourceError = err.Error()
+			log.Info("openstack source get or create message", "cloud_id", spec.CloudID, "error", err)
+		}
+		st.SourceDefined = &defined
+		st.LastSourceCheckTime = lastCheck
 	}
-	st.SourceDefined = &defined
-	st.LastSourceCheckTime = lastCheck
+	ospSourceSpecs = requests
 }
 
-// openStackSourceExists reports whether the OpenStack integration has been confirmed in cost management.
-func openStackSourceExists(cr *metricscfgv1beta1.MetricsConfig) bool {
-	st := cr.Status.OpenStackPrometheus
+// openStackSourceExists reports whether the integration of the given OpenStack cloud has been confirmed.
+func openStackSourceExists(cr *metricscfgv1beta1.MetricsConfig, cloudID string) bool {
+	st := openStackStatus(cr, cloudID)
 	return st != nil && st.SourceDefined != nil && *st.SourceDefined
 }
 
-// isOpenStackPayload reports whether the payload manifest belongs to the OpenStack integration.
-func isOpenStackPayload(cr *metricscfgv1beta1.MetricsConfig, m packaging.FileInfoManifest) bool {
-	cloudID := packaging.OpenStackCloudID(cr)
-	return cloudID != "" && cloudID != cr.Status.ClusterID && m.ClusterID == cloudID
+// openStackPayloadCloud returns the cloud_id owning a payload manifest, when the manifest belongs to a
+// configured OpenStack cloud.
+func openStackPayloadCloud(cr *metricscfgv1beta1.MetricsConfig, m packaging.FileInfoManifest) (string, bool) {
+	for _, cloud := range cr.Spec.OpenStackPrometheusConfigs {
+		if cloud.CloudID == "" || cloud.CloudID == cr.Status.ClusterID {
+			continue
+		}
+		if m.ClusterID == cloud.CloudID {
+			return cloud.CloudID, true
+		}
+	}
+	return "", false
 }
 
 func checkSource(r *MetricsConfigReconciler, handler *sources.SourceHandler, cr *metricscfgv1beta1.MetricsConfig) {
@@ -845,8 +872,13 @@ func (r *MetricsConfigReconciler) setAuthAndUpload(ctx context.Context, cr *metr
 	}
 
 	doUpload := uploadFiles != nil
-	doSourceCheck := cr.Status.Source.LastSourceCheckTime.IsZero() ||
-		(cr.Spec.OpenStackPrometheusConfig != nil && (cr.Status.OpenStackPrometheus == nil || cr.Status.OpenStackPrometheus.LastSourceCheckTime.IsZero()))
+	doSourceCheck := cr.Status.Source.LastSourceCheckTime.IsZero()
+	for i := range cr.Status.OpenStackPrometheusConfigs {
+		if cr.Status.OpenStackPrometheusConfigs[i].LastSourceCheckTime.IsZero() {
+			doSourceCheck = true
+			break
+		}
+	}
 
 	if !doUpload && !doSourceCheck {
 		// if there are no files and a time for source check, we do
@@ -878,7 +910,13 @@ func (r *MetricsConfigReconciler) setAuthAndUpload(ctx context.Context, cr *metr
 	// Check if the sources are defined before attempting upload. OpenShift and OpenStack payloads are
 	// routed to different integrations, so each payload waits for its own integration.
 	sourceExists := cr.Status.Source.SourceDefined != nil && *cr.Status.Source.SourceDefined
-	ospSourceExists := openStackSourceExists(cr)
+	ospSourceExists := false
+	for i := range cr.Status.OpenStackPrometheusConfigs {
+		if st := &cr.Status.OpenStackPrometheusConfigs[i]; st.SourceDefined != nil && *st.SourceDefined {
+			ospSourceExists = true
+			break
+		}
+	}
 
 	if !sourceExists && !ospSourceExists {
 		displayURL := formatURLForDisplay(cr.Status.APIURL)
@@ -888,8 +926,8 @@ func (r *MetricsConfigReconciler) setAuthAndUpload(ctx context.Context, cr *metr
 	}
 
 	canUpload := func(m packaging.FileInfoManifest) bool {
-		if isOpenStackPayload(cr, m) {
-			return ospSourceExists
+		if cloudID, ok := openStackPayloadCloud(cr, m); ok {
+			return openStackSourceExists(cr, cloudID)
 		}
 		return sourceExists
 	}
@@ -1012,8 +1050,8 @@ func (r *MetricsConfigReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, err
 	}
 
-	// optionally connect to the OpenStack (RHOSO) telemetry prometheus
-	if err := getOpenStackPromCollector(ctx, r, cr); err != nil {
+	// optionally connect to the OpenStack (RHOSO) telemetry prometheuses, one per cloud
+	if err := getOpenStackPromCollectors(ctx, r, cr); err != nil {
 		log.Info("failed to get openstack prometheus connection", "error", err)
 		r.updateStatusAndLogError(ctx, cr)
 		return ctrl.Result{}, err

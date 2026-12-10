@@ -24,6 +24,7 @@ import (
 	"github.com/prometheus/common/model"
 
 	metricscfgv1beta1 "github.com/project-koku/koku-metrics-operator/api/v1beta1"
+	"github.com/project-koku/koku-metrics-operator/internal/cloudid"
 	"github.com/project-koku/koku-metrics-operator/internal/dirconfig"
 )
 
@@ -119,11 +120,12 @@ func TestGenerateOpenStackInstanceReport(t *testing.T) {
 	dir := t.TempDir()
 	dirCfg := &dirconfig.DirectoryConfig{Reports: dirconfig.Directory{Path: dir}}
 
-	if err := generateOpenStackInstanceReport(logr.Discard(), osc, dirCfg, "202011"); err != nil {
+	cloud := OpenStackCloud{CloudID: "cloud-a", FileToken: "cloud-a", Collector: osc}
+	if err := generateOpenStackInstanceReport(logr.Discard(), cloud, dirCfg, "202011"); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	idx, rows := readOSPReport(t, filepath.Join(dir, openstackFilePrefix+"202011.csv"))
+	idx, rows := readOSPReport(t, filepath.Join(dir, openstackFilePrefix+"cloud-a"+openstackInstanceSuffix+"202011.csv"))
 	header := openstackInstanceRow{}.csvHeader()
 	if len(idx) != len(header) {
 		t.Fatalf("header mismatch: got %d columns, want %d", len(idx), len(header))
@@ -187,11 +189,12 @@ func TestGenerateOpenStackVMMetricsReport(t *testing.T) {
 	dir := t.TempDir()
 	dirCfg := &dirconfig.DirectoryConfig{Reports: dirconfig.Directory{Path: dir}}
 
-	if err := generateOpenStackVMMetricsReport(logr.Discard(), osc, dirCfg, "202011"); err != nil {
+	cloud := OpenStackCloud{CloudID: "cloud-a", FileToken: "cloud-a", Collector: osc}
+	if err := generateOpenStackVMMetricsReport(logr.Discard(), cloud, dirCfg, "202011"); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	idx, rows := readOSPReport(t, filepath.Join(dir, openstackVMFilePrefix+"202011.csv"))
+	idx, rows := readOSPReport(t, filepath.Join(dir, openstackFilePrefix+"cloud-a"+openstackVMSuffix+"202011.csv"))
 	header := vmRow{}.csvHeader()
 	if len(idx) != len(header) {
 		t.Fatalf("header mismatch: got %d columns, want %d", len(idx), len(header))
@@ -239,6 +242,39 @@ func TestGenerateOpenStackVMMetricsReport(t *testing.T) {
 		}
 		if row[i] != val {
 			t.Errorf("column %q: got %q, want %q", col, row[i], val)
+		}
+	}
+}
+
+func TestGenerateOpenStackReportsPerCloud(t *testing.T) {
+	dir := t.TempDir()
+	dirCfg := &dirconfig.DirectoryConfig{Reports: dirconfig.Directory{Path: dir}}
+
+	for _, cloudID := range []string{"cloud-a", "Cloud B"} {
+		mapResults := ospMockResults()
+		ts := fakeTimeRange
+		cloud := OpenStackCloud{
+			CloudID:   cloudID,
+			FileToken: cloudid.Token(cloudID),
+			Collector: &PrometheusCollector{
+				PromConn:   mockPrometheusConnection{mappedResults: &mapResults, t: t},
+				TimeSeries: &ts,
+			},
+		}
+		if err := generateOpenStackInstanceReport(logr.Discard(), cloud, dirCfg, "202011"); err != nil {
+			t.Fatalf("instance report for %s: %v", cloudID, err)
+		}
+		if err := generateOpenStackVMMetricsReport(logr.Discard(), cloud, dirCfg, "202011"); err != nil {
+			t.Fatalf("vm report for %s: %v", cloudID, err)
+		}
+	}
+
+	for _, cloudID := range []string{"cloud-a", "Cloud B"} {
+		for _, suffix := range []string{openstackInstanceSuffix, openstackVMSuffix} {
+			path := filepath.Join(dir, openstackFilePrefix+cloudid.Token(cloudID)+suffix+"202011.csv")
+			if _, err := os.Stat(path); err != nil {
+				t.Errorf("expected report %s: %v", path, err)
+			}
 		}
 	}
 }
@@ -320,12 +356,11 @@ func TestSetPrometheusConnectionInlineCA(t *testing.T) {
 
 func TestGetOpenStackPromConn(t *testing.T) {
 	errConn := errors.New("connection refused")
-	newCR := func() *metricscfgv1beta1.MetricsConfig {
-		return &metricscfgv1beta1.MetricsConfig{Spec: metricscfgv1beta1.MetricsConfigSpec{
-			OpenStackPrometheusConfig: &metricscfgv1beta1.OpenStackPrometheusSpec{
-				SvcAddress: "https://metric-storage-prometheus.openstack.svc:9090",
-			},
-		}}
+	newSpec := func() *metricscfgv1beta1.OpenStackPrometheusSpec {
+		return &metricscfgv1beta1.OpenStackPrometheusSpec{
+			CloudID:    "cloud-a",
+			SvcAddress: "https://metric-storage-prometheus.openstack.svc:9090",
+		}
 	}
 	cfgCalls, connCalls := 0, 0
 	cfgSetter := func(spec *metricscfgv1beta1.OpenStackPrometheusSpec, ca string, c *PrometheusCollector) error {
@@ -346,12 +381,12 @@ func TestGetOpenStackPromConn(t *testing.T) {
 	ps = nil
 
 	c := NewPromCollector("/nonexistent")
-	cr := newCR()
-	if err := c.GetOpenStackPromConn(cr, "", cfgSetter, connSetter, okTester); err != nil {
+	spec := newSpec()
+	st := &metricscfgv1beta1.OpenStackPrometheusStatus{}
+	if err := c.GetOpenStackPromConn(spec, st, "", cfgSetter, connSetter, okTester); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	st := cr.Status.OpenStackPrometheus
-	if st == nil || !st.PrometheusConfigured || !st.PrometheusConnected || st.SvcAddress != cr.Spec.OpenStackPrometheusConfig.SvcAddress {
+	if !st.PrometheusConfigured || !st.PrometheusConnected || st.SvcAddress != spec.SvcAddress || st.CloudID != "cloud-a" {
 		t.Fatalf("unexpected status: %+v", st)
 	}
 	if ps != nil {
@@ -359,7 +394,7 @@ func TestGetOpenStackPromConn(t *testing.T) {
 	}
 
 	// unchanged spec and CA: no reconfiguration
-	if err := c.GetOpenStackPromConn(cr, "", cfgSetter, connSetter, okTester); err != nil {
+	if err := c.GetOpenStackPromConn(spec, st, "", cfgSetter, connSetter, okTester); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if cfgCalls != 1 || connCalls != 1 {
@@ -367,7 +402,7 @@ func TestGetOpenStackPromConn(t *testing.T) {
 	}
 
 	// CA change triggers reconfiguration
-	if err := c.GetOpenStackPromConn(cr, "new-ca", cfgSetter, connSetter, okTester); err != nil {
+	if err := c.GetOpenStackPromConn(spec, st, "new-ca", cfgSetter, connSetter, okTester); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if cfgCalls != 2 || connCalls != 2 {
@@ -375,20 +410,21 @@ func TestGetOpenStackPromConn(t *testing.T) {
 	}
 
 	// failing test query is reported in status
-	if err := c.GetOpenStackPromConn(cr, "new-ca", cfgSetter, connSetter, badTester); err == nil {
+	if err := c.GetOpenStackPromConn(spec, st, "new-ca", cfgSetter, connSetter, badTester); err == nil {
 		t.Error("expected test query error")
 	}
-	if cr.Status.OpenStackPrometheus.PrometheusConnected || cr.Status.OpenStackPrometheus.ConnectionError == "" {
-		t.Errorf("expected connection error in status: %+v", cr.Status.OpenStackPrometheus)
+	if st.PrometheusConnected || st.ConnectionError == "" {
+		t.Errorf("expected connection error in status: %+v", st)
 	}
 
 	// invalid address is reported as a configuration error
-	cr = newCR()
-	cr.Spec.OpenStackPrometheusConfig.SvcAddress = "https://prometheus.example.com"
-	if err := c.GetOpenStackPromConn(cr, "", cfgSetter, connSetter, okTester); err == nil {
+	spec = newSpec()
+	spec.SvcAddress = "https://prometheus.example.com"
+	st = &metricscfgv1beta1.OpenStackPrometheusStatus{}
+	if err := c.GetOpenStackPromConn(spec, st, "", cfgSetter, connSetter, okTester); err == nil {
 		t.Error("expected configuration error")
 	}
-	if cr.Status.OpenStackPrometheus.PrometheusConfigured || cr.Status.OpenStackPrometheus.ConfigError == "" {
-		t.Errorf("expected configuration error in status: %+v", cr.Status.OpenStackPrometheus)
+	if st.PrometheusConfigured || st.ConfigError == "" {
+		t.Errorf("expected configuration error in status: %+v", st)
 	}
 }

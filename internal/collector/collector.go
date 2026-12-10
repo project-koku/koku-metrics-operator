@@ -25,16 +25,17 @@ import (
 )
 
 var (
-	podFilePrefix          = "cm-openshift-pod-usage-"
-	volFilePrefix          = "cm-openshift-storage-usage-"
-	vmFilePrefix           = "cm-openshift-vm-usage-"
-	openstackFilePrefix    = "cm-openstack-instance-usage-"
-	openstackVMFilePrefix  = "cm-openstack-vm-usage-"
-	nodeFilePrefix         = "cm-openshift-node-usage-"
-	namespaceFilePrefix    = "cm-openshift-namespace-usage-"
-	nvidiaGpuFilePrefix    = "cm-openshift-nvidia-gpu-usage-"
-	rosContainerFilePrefix = "ros-openshift-container-"
-	rosNamespaceFilePrefix = "ros-openshift-namespace-"
+	podFilePrefix           = "cm-openshift-pod-usage-"
+	volFilePrefix           = "cm-openshift-storage-usage-"
+	vmFilePrefix            = "cm-openshift-vm-usage-"
+	openstackFilePrefix     = "cm-openstack-"
+	openstackInstanceSuffix = "-instance-usage-"
+	openstackVMSuffix       = "-vm-usage-"
+	nodeFilePrefix          = "cm-openshift-node-usage-"
+	namespaceFilePrefix     = "cm-openshift-namespace-usage-"
+	nvidiaGpuFilePrefix     = "cm-openshift-nvidia-gpu-usage-"
+	rosContainerFilePrefix  = "ros-openshift-container-"
+	rosNamespaceFilePrefix  = "ros-openshift-namespace-"
 
 	statusTimeFormat = "2006-01-02 15:04:05"
 
@@ -193,27 +194,37 @@ func (r *mappedResults) iterateMatrix(matrix model.Matrix, q query) {
 	}
 }
 
+// OpenStackCloud identifies one OpenStack cloud being collected and the collector connected to its
+// telemetry Prometheus. FileToken is the filename-safe form of CloudID embedded in report names.
+type OpenStackCloud struct {
+	CloudID   string
+	FileToken string
+	Collector *PrometheusCollector
+}
+
 // GenerateReports is responsible for querying prometheus and writing to report files.
-// osc is the optional OpenStack telemetry Prometheus collector; when nil no OpenStack report is generated.
-func GenerateReports(cr *metricscfgv1beta1.MetricsConfig, dirCfg *dirconfig.DirectoryConfig, c *PrometheusCollector, osc *PrometheusCollector) error {
+// ospClouds are the optional OpenStack telemetry Prometheus collectors, one per cloud. Errors are isolated per
+// cloud: a failing cloud is reported in the returned map and does not block the others or the OpenShift reports.
+func GenerateReports(cr *metricscfgv1beta1.MetricsConfig, dirCfg *dirconfig.DirectoryConfig, c *PrometheusCollector, ospClouds []OpenStackCloud) (map[string]error, error) {
 	log := log.WithName("GenerateReports")
 	log.Info(fmt.Sprintf("prometheus query timeout set to: %.0f seconds", c.ContextTimeout.Seconds()))
 
 	// yearMonth is used in filenames
 	yearMonth := c.TimeSeries.Start.Format("200601") // this corresponds to YYYYMM format
+	cloudErrors := make(map[string]error)
 	updateReportStatus(cr, c.TimeSeries)
 
 	// ################################################################################################################
 	log.Info("querying for node metrics")
 	nodeResults := mappedResults{}
 	if err := c.getQueryRangeResults(nodeQueries, &nodeResults, MaxRetries); err != nil {
-		return err
+		return nil, err
 	}
 
 	if len(nodeResults) <= 0 {
 		log.Info("no data to report")
 		// there is no data for the hour queried. Return nothing
-		return ErrNoData
+		return nil, ErrNoData
 	}
 	for node, val := range nodeResults {
 		resourceID := getResourceID(val["provider_id"])
@@ -224,22 +235,28 @@ func GenerateReports(cr *metricscfgv1beta1.MetricsConfig, dirCfg *dirconfig.Dire
 	for node, val := range nodeResults {
 		usage := newNodeRow(c.TimeSeries)
 		if err := getStruct(val, &usage, nodeRows, node); err != nil {
-			return err
+			return nil, err
 		}
 	}
 
 	// ######## this actually generates the node report and the others for cost-management
 	if cr.Spec.PrometheusConfig.DisableMetricsCollectionCostManagement != nil && !*cr.Spec.PrometheusConfig.DisableMetricsCollectionCostManagement {
 		if err := generateCostManagementReports(log, c, dirCfg, nodeRows, yearMonth); err != nil {
-			return err
+			return nil, err
 		}
-		if osc != nil {
-			osc.TimeSeries = c.TimeSeries
-			if err := generateOpenStackInstanceReport(log, osc, dirCfg, yearMonth); err != nil {
-				return err
+		for _, cloud := range ospClouds {
+			if cloud.Collector == nil {
+				continue
 			}
-			if err := generateOpenStackVMMetricsReport(log, osc, dirCfg, yearMonth); err != nil {
-				return err
+			cloud.Collector.TimeSeries = c.TimeSeries
+			if err := generateOpenStackInstanceReport(log, cloud, dirCfg, yearMonth); err != nil {
+				cloudErrors[cloud.CloudID] = fmt.Errorf("instance report: %w", err)
+				log.Error(err, "openstack instance report failed", "cloud_id", cloud.CloudID)
+				continue
+			}
+			if err := generateOpenStackVMMetricsReport(log, cloud, dirCfg, yearMonth); err != nil {
+				cloudErrors[cloud.CloudID] = fmt.Errorf("vm report: %w", err)
+				log.Error(err, "openstack vm report failed", "cloud_id", cloud.CloudID)
 			}
 		}
 	}
@@ -262,7 +279,7 @@ func GenerateReports(cr *metricscfgv1beta1.MetricsConfig, dirCfg *dirconfig.Dire
 			rosCollector.TimeSeries = timeRange
 			if err = generateResourceOptimizationReports(log, rosCollector, dirCfg, nodeRows, yearMonth); err != nil {
 				if !errors.Is(err, ErrROSNoEnabledNamespaces) {
-					return err
+					return nil, err
 				}
 			}
 			start = start.Add(15 * time.Minute)
@@ -270,13 +287,13 @@ func GenerateReports(cr *metricscfgv1beta1.MetricsConfig, dirCfg *dirconfig.Dire
 		}
 
 		if errors.Is(err, ErrROSNoEnabledNamespaces) {
-			return ErrROSNoEnabledNamespaces
+			return nil, ErrROSNoEnabledNamespaces
 		}
 	}
 
 	//################################################################################################################
 
-	return nil
+	return cloudErrors, nil
 }
 
 func generateCostManagementReports(log gologr.Logger, c *PrometheusCollector, dirCfg *dirconfig.DirectoryConfig, nodeRows mappedCSVStruct, yearMonth string) error {
@@ -496,7 +513,9 @@ func generateCostVMMetricsReport(log gologr.Logger, c *PrometheusCollector, dirC
 }
 
 // generateOpenStackInstanceReport generates the OpenStack instance usage report from ceilometer metrics.
-func generateOpenStackInstanceReport(log gologr.Logger, c *PrometheusCollector, dirCfg *dirconfig.DirectoryConfig, yearMonth string) error {
+func generateOpenStackInstanceReport(logger gologr.Logger, cloud OpenStackCloud, dirCfg *dirconfig.DirectoryConfig, yearMonth string) error {
+	log := logger.WithValues("cloud_id", cloud.CloudID)
+	c := cloud.Collector
 	log.Info("querying for openstack instance metrics")
 	instanceResults := mappedResults{}
 	if err := c.getQueryRangeResults(openstackInstanceQueries, &instanceResults, MaxRetries); err != nil {
@@ -520,7 +539,7 @@ func generateOpenStackInstanceReport(log gologr.Logger, c *PrometheusCollector, 
 	emptyRow := newOpenStackInstanceRow(c.TimeSeries)
 	instanceReport := report{
 		file: &file{
-			name: openstackFilePrefix + yearMonth + ".csv",
+			name: openstackFilePrefix + cloud.FileToken + openstackInstanceSuffix + yearMonth + ".csv",
 			path: dirCfg.Reports.Path,
 		},
 		data: &data{
@@ -540,7 +559,9 @@ func generateOpenStackInstanceReport(log gologr.Logger, c *PrometheusCollector, 
 
 // generateOpenStackVMMetricsReport writes the OpenStack instance usage in the VM report schema so VM cost
 // models (vm_cost_per_hour per flavor) can be applied. Koku joins these rows to the pod report rows.
-func generateOpenStackVMMetricsReport(log gologr.Logger, c *PrometheusCollector, dirCfg *dirconfig.DirectoryConfig, yearMonth string) error {
+func generateOpenStackVMMetricsReport(logger gologr.Logger, cloud OpenStackCloud, dirCfg *dirconfig.DirectoryConfig, yearMonth string) error {
+	log := logger.WithValues("cloud_id", cloud.CloudID)
+	c := cloud.Collector
 	log.Info("querying for openstack vm metrics")
 	vmResults := mappedResults{}
 	if err := c.getQueryRangeResults(openstackVMQueries, &vmResults, MaxRetries); err != nil {
@@ -564,7 +585,7 @@ func generateOpenStackVMMetricsReport(log gologr.Logger, c *PrometheusCollector,
 	emptyVMRow := newVMRow(c.TimeSeries)
 	vmReport := report{
 		file: &file{
-			name: openstackVMFilePrefix + yearMonth + ".csv",
+			name: openstackFilePrefix + cloud.FileToken + openstackVMSuffix + yearMonth + ".csv",
 			path: dirCfg.Reports.Path,
 		},
 		data: &data{

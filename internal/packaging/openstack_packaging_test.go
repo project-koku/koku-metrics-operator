@@ -13,6 +13,7 @@ import (
 	"time"
 
 	metricscfgv1beta1 "github.com/project-koku/koku-metrics-operator/api/v1beta1"
+	"github.com/project-koku/koku-metrics-operator/internal/cloudid"
 )
 
 const (
@@ -23,20 +24,21 @@ const (
 		"2021-01-01 00:00:00 +0000 UTC,2021-02-01 00:00:00 +0000 UTC,2021-01-05 18:00:00 +0000 UTC,2021-01-05 18:59:59 +0000 UTC,a\n"
 )
 
-func ospTestCR(cloudID string) *metricscfgv1beta1.MetricsConfig {
+func ospTestCR(cloudIDs ...string) *metricscfgv1beta1.MetricsConfig {
 	maxSize := int64(100)
 	cr := &metricscfgv1beta1.MetricsConfig{}
 	cr.Spec.Packaging.MaxReports = 10
 	cr.Status.Packaging.MaxSize = &maxSize
 	cr.Status.ClusterID = ospTestClusterID
-	if cloudID != "" {
-		cr.Spec.OpenStackPrometheusConfig = &metricscfgv1beta1.OpenStackPrometheusSpec{CloudID: cloudID}
+	for _, id := range cloudIDs {
+		cr.Spec.OpenStackPrometheusConfigs = append(cr.Spec.OpenStackPrometheusConfigs,
+			metricscfgv1beta1.OpenStackPrometheusSpec{CloudID: id})
 	}
 	return cr
 }
 
 // packageOSPTest stages the given report files, packages them and returns manifests keyed by tarball name.
-func packageOSPTest(t *testing.T, cr *metricscfgv1beta1.MetricsConfig, withOCP, withOSP bool) map[string]FileInfoManifest {
+func packageOSPTest(t *testing.T, cr *metricscfgv1beta1.MetricsConfig, withOCP bool, ospCloudIDs ...string) map[string]FileInfoManifest {
 	t.Helper()
 	dirCfg := genDirCfg(t, t.TempDir())
 	if withOCP {
@@ -44,8 +46,9 @@ func packageOSPTest(t *testing.T, cr *metricscfgv1beta1.MetricsConfig, withOCP, 
 			t.Fatal(err)
 		}
 	}
-	if withOSP {
-		if err := os.WriteFile(filepath.Join(dirCfg.Reports.Path, "cm-openstack-instance-usage-202101.csv"), []byte(ospTestCSV), 0644); err != nil {
+	for _, cloudID := range ospCloudIDs {
+		name := "cm-openstack-" + cloudid.Token(cloudID) + "-instance-usage-202101.csv"
+		if err := os.WriteFile(filepath.Join(dirCfg.Reports.Path, name), []byte(ospTestCSV), 0644); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -81,7 +84,7 @@ func countFiles(files []string, marker string) int {
 }
 
 func TestPackageReportsSeparatesOpenStackPayload(t *testing.T) {
-	manifests := packageOSPTest(t, ospTestCR(ospTestCloudID), true, true)
+	manifests := packageOSPTest(t, ospTestCR(ospTestCloudID), true, ospTestCloudID)
 	if len(manifests) != 2 {
 		t.Fatalf("expected 2 tarballs, got %d: %v", len(manifests), manifests)
 	}
@@ -109,7 +112,7 @@ func TestPackageReportsSeparatesOpenStackPayload(t *testing.T) {
 	if osp.ClusterID != ospTestCloudID {
 		t.Errorf("openstack manifest cluster_id = %q, want %q", osp.ClusterID, ospTestCloudID)
 	}
-	if len(osp.Files) != 1 || countFiles(osp.Files, "cm-openstack-instance-usage") != 1 {
+	if len(osp.Files) != 1 || countFiles(osp.Files, "cm-openstack-"+cloudid.Token(ospTestCloudID)) != 1 {
 		t.Errorf("unexpected openstack manifest files: %v", osp.Files)
 	}
 	if len(osp.ROSFiles) != 0 {
@@ -126,38 +129,65 @@ func TestPackageReportsSeparatesOpenStackPayload(t *testing.T) {
 }
 
 func TestPackageReportsOpenStackOnly(t *testing.T) {
-	manifests := packageOSPTest(t, ospTestCR(ospTestCloudID), false, true)
+	manifests := packageOSPTest(t, ospTestCR(ospTestCloudID), false, ospTestCloudID)
 	if len(manifests) != 1 {
 		t.Fatalf("expected 1 tarball, got %d", len(manifests))
 	}
 	for name, m := range manifests {
-		if !strings.Contains(name, "-openstack") || m.ClusterID != ospTestCloudID {
+		if !strings.Contains(name, "-openstack-"+cloudid.Token(ospTestCloudID)) || m.ClusterID != ospTestCloudID {
 			t.Errorf("expected only the openstack payload, got %s with cluster_id %q", name, m.ClusterID)
 		}
 	}
 }
 
+func TestPackageReportsMultipleOpenStackClouds(t *testing.T) {
+	clouds := []string{"cloud-a", "cloud-b"}
+	manifests := packageOSPTest(t, ospTestCR(clouds...), true, clouds...)
+	if len(manifests) != 3 {
+		t.Fatalf("expected 3 tarballs (1 openshift + 2 openstack), got %d: %v", len(manifests), manifests)
+	}
+	found := map[string]FileInfoManifest{}
+	for name, m := range manifests {
+		for _, id := range clouds {
+			if strings.Contains(name, "-openstack-"+cloudid.Token(id)) {
+				found[id] = m
+			}
+		}
+	}
+	for _, id := range clouds {
+		m, ok := found[id]
+		if !ok {
+			t.Fatalf("missing openstack payload for cloud %q: %v", id, manifests)
+		}
+		if m.ClusterID != id {
+			t.Errorf("cloud %q manifest cluster_id = %q", id, m.ClusterID)
+		}
+		if len(m.Files) != 1 || !strings.Contains(m.Files[0], "cm-openstack-"+cloudid.Token(id)) {
+			t.Errorf("cloud %q payload has wrong files: %v", id, m.Files)
+		}
+	}
+}
+
 func TestPackageReportsOpenStackWithoutCloudID(t *testing.T) {
-	manifests := packageOSPTest(t, ospTestCR(""), true, true)
+	// An OpenStack report whose token does not match any configured cloud is not uploaded.
+	manifests := packageOSPTest(t, ospTestCR(), true, "unknown-cloud")
 	if len(manifests) != 1 {
 		t.Fatalf("expected only the openshift tarball, got %d", len(manifests))
 	}
 	for name, m := range manifests {
 		if strings.Contains(name, "-openstack") || countFiles(m.Files, "cm-openstack-") != 0 {
-			t.Errorf("openstack files must not be packaged without a cloud_id: %s %v", name, m.Files)
+			t.Errorf("openstack files must not be packaged without a configured cloud: %s %v", name, m.Files)
 		}
 	}
 }
 
-func TestOpenStackCloudIDFallsBackToStatus(t *testing.T) {
-	cr := ospTestCR("")
-	cr.Status.OpenStackPrometheus = &metricscfgv1beta1.OpenStackPrometheusStatus{CloudID: "from-status"}
-	if got := OpenStackCloudID(cr); got != "from-status" {
-		t.Errorf("OpenStackCloudID() = %q, want %q", got, "from-status")
+func TestOpenStackCloudIDsByToken(t *testing.T) {
+	cr := ospTestCR("rhoso-cloud-id", "Other Cloud")
+	ids := OpenStackCloudIDsByToken(cr)
+	if ids[cloudid.Token("rhoso-cloud-id")] != "rhoso-cloud-id" {
+		t.Errorf("unexpected token map: %v", ids)
 	}
-	cr = ospTestCR("from-spec")
-	cr.Status.OpenStackPrometheus = &metricscfgv1beta1.OpenStackPrometheusStatus{CloudID: "from-status"}
-	if got := OpenStackCloudID(cr); got != "from-spec" {
-		t.Errorf("OpenStackCloudID() = %q, want %q", got, "from-spec")
+	if ids[cloudid.Token("Other Cloud")] != "Other Cloud" {
+		t.Errorf("unexpected token map: %v", ids)
 	}
 }
