@@ -16,9 +16,8 @@ COPY bundle/manifests /manifests/
 COPY bundle/metadata /metadata/
 
 # Openshift specific labels
-ARG OPERATOR_BUILDER_COMMIT="45fd8c6572ba9a3e90a657036808ac78e1366e28"
-LABEL io.openshift.build.commit.id="${OPERATOR_BUILDER_COMMIT}"
-LABEL io.openshift.build.commit.url="https://github.com/project-koku/koku-metrics-operator/commit/${OPERATOR_BUILDER_COMMIT}"
+LABEL io.openshift.build.commit.id="d50c4f7489408bffeaee4ff03336f31520e5072f"
+LABEL io.openshift.build.commit.url="https://github.com/project-koku/koku-metrics-operator/commit/d50c4f7489408bffeaee4ff03336f31520e5072f"
 LABEL io.k8s.display-name="Cost Management Metrics Operator"
 LABEL io.k8s.description="Component required to gather metrics from Prometheus, package and upload them to the cost management service in the cloud. The operator can work in clusters connected to the Internet and air-gapped (with additional configuration and steps)"
 LABEL io.openshift.build.source-location="https://github.com/project-koku/koku-metrics-operator"
