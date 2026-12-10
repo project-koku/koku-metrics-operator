@@ -39,7 +39,7 @@ metadata:
     capabilities: Seamless Upgrades
     categories: Monitoring
     certified: "true"
-    containerImage: registry.redhat.io/costmanagement/costmanagement-metrics-rhel9-operator@sha256:20f0ee305b272e780dc5a13b1b2f0a7af9ccec43eb7ae082cf89f9a4cc12eac6
+    containerImage: registry.redhat.io/costmanagement/costmanagement-metrics-rhel9-operator@sha256:b20a0cebb51865a536121e672b33fec4510aedd5b73479ca821610647ffddfca
     createdAt: "2026-12-10T17:45:46Z"
     description: A Golang-based OpenShift Operator that generates and uploads OpenShift usage metrics to cost management.
     features.operators.openshift.io/cnf: "false"
@@ -563,7 +563,7 @@ spec:
                         valueFrom:
                           fieldRef:
                             fieldPath: metadata.annotations['olm.targetNamespaces']
-                    image: registry.redhat.io/costmanagement/costmanagement-metrics-rhel9-operator@sha256:20f0ee305b272e780dc5a13b1b2f0a7af9ccec43eb7ae082cf89f9a4cc12eac6
+                    image: registry.redhat.io/costmanagement/costmanagement-metrics-rhel9-operator@sha256:b20a0cebb51865a536121e672b33fec4510aedd5b73479ca821610647ffddfca
                     livenessProbe:
                       httpGet:
                         path: /healthz
