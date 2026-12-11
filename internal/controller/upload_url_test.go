@@ -1,0 +1,132 @@
+//
+// Copyright 2026 Red Hat Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+
+package controller
+
+import (
+	"archive/tar"
+	"compress/gzip"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	metricscfgv1beta1 "github.com/project-koku/koku-metrics-operator/api/v1beta1"
+	"github.com/project-koku/koku-metrics-operator/internal/crhchttp"
+	"github.com/project-koku/koku-metrics-operator/internal/dirconfig"
+	"github.com/project-koku/koku-metrics-operator/internal/packaging"
+)
+
+func writeTestPayload(t *testing.T, path string) {
+	t.Helper()
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatalf("create payload: %v", err)
+	}
+	defer f.Close()
+	gz := gzip.NewWriter(f)
+	tw := tar.NewWriter(gz)
+	manifest := []byte(`{"uuid":"test-manifest","files":["a.csv"]}`)
+	if err := tw.WriteHeader(&tar.Header{Name: "manifest.json", Mode: 0o600, Size: int64(len(manifest))}); err != nil {
+		t.Fatalf("write tar header: %v", err)
+	}
+	if _, err := tw.Write(manifest); err != nil {
+		t.Fatalf("write tar body: %v", err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("close tar: %v", err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatalf("close gzip: %v", err)
+	}
+}
+
+func TestUploadFilesValidatesIngressURL(t *testing.T) {
+	tests := []struct {
+		name         string
+		ingressPath  func(host string) string
+		wantUploaded bool
+		wantErrIn    string
+	}{
+		{
+			name:         "default-style path reaches the api_url host",
+			ingressPath:  func(string) string { return "/api/ingress/v1/upload" },
+			wantUploaded: true,
+		},
+		{
+			name:        "path that moves the host is refused before any request is sent",
+			ingressPath: func(host string) string { return "@" + host + "/api/ingress/v1/upload" },
+			wantErrIn:   "refusing to upload",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var apiHits, otherHits atomic.Int32
+			var otherAuth atomic.Value
+			// stands in for the legitimate api_url
+			api := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				apiHits.Add(1)
+				w.WriteHeader(http.StatusAccepted)
+			}))
+			defer api.Close()
+			// stands in for a host the path tries to redirect the request to
+			other := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				otherHits.Add(1)
+				otherAuth.Store(r.Header.Get("Authorization"))
+				w.WriteHeader(http.StatusAccepted)
+			}))
+			defer other.Close()
+
+			uploadDir := t.TempDir()
+			const file = "payload.tar.gz"
+			writeTestPayload(t, filepath.Join(uploadDir, file))
+
+			dirCfg := &dirconfig.DirectoryConfig{}
+			dirCfg.Upload.Path = uploadDir
+
+			zero := int64(0)
+			cr := &metricscfgv1beta1.MetricsConfig{}
+			cr.Status.APIURL = api.URL
+			cr.Status.Upload.IngressAPIPath = tt.ingressPath(strings.TrimPrefix(other.URL, "https://"))
+			cr.Status.Upload.UploadWait = &zero
+
+			authConfig := &crhchttp.AuthConfig{
+				Authentication:    metricscfgv1beta1.Token,
+				BearerTokenString: "test-token",
+				ValidateCert:      false,
+			}
+
+			r := &MetricsConfigReconciler{}
+			if err := r.uploadFiles(authConfig, cr, dirCfg, &packaging.FilePackager{DirCfg: dirCfg}, []string{file}); err != nil {
+				t.Fatalf("uploadFiles returned error: %v", err)
+			}
+
+			if n := otherHits.Load(); n != 0 {
+				t.Fatalf("the redirected host received %d request(s), authorization=%v", n, otherAuth.Load())
+			}
+			if tt.wantUploaded {
+				if apiHits.Load() != 1 {
+					t.Fatalf("expected 1 upload to api_url, got %d", apiHits.Load())
+				}
+				if cr.Status.Upload.UploadError != "" {
+					t.Fatalf("unexpected upload error: %s", cr.Status.Upload.UploadError)
+				}
+				return
+			}
+			if apiHits.Load() != 0 {
+				t.Fatalf("expected no request to be sent, api_url received %d", apiHits.Load())
+			}
+			if !strings.Contains(cr.Status.Upload.UploadError, tt.wantErrIn) {
+				t.Fatalf("expected status error containing %q, got %q", tt.wantErrIn, cr.Status.Upload.UploadError)
+			}
+			if _, err := os.Stat(filepath.Join(uploadDir, file)); err != nil {
+				t.Fatalf("payload must be kept for a later retry: %v", err)
+			}
+		})
+	}
+}
