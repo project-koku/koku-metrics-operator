@@ -206,3 +206,45 @@ func TestValidateCredentialsRetriesAfterSourcesPathChange(t *testing.T) {
 		t.Fatalf("expected validation to be retried against the api, got %d request(s)", hits.Load())
 	}
 }
+
+func TestValidateCredentialsRetriesAfterAPIURLChange(t *testing.T) {
+	var hits atomic.Int32
+	api := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_, _ = w.Write([]byte(`{"meta":{"count":0},"data":[]}`))
+	}))
+	defer api.Close()
+
+	previousValidation = nil
+	defer func() { previousValidation = nil }()
+
+	// api_url is one character short and sources_path starts with it, so both
+	// configurations concatenate to the same URL but only the second keeps the host
+	last := len(api.URL) - 1
+	handler := &sources.SourceHandler{
+		APIURL: api.URL[:last],
+		Auth: &crhchttp.AuthConfig{
+			Authentication:    metricscfgv1beta1.Basic,
+			BasicAuthUser:     "user",
+			BasicAuthPassword: "pass",
+		},
+		Spec: metricscfgv1beta1.CloudDotRedHatSourceStatus{SourcesAPIPath: api.URL[last:] + "/api/sources/v1.0/"},
+	}
+	cr := &metricscfgv1beta1.MetricsConfig{}
+	cr.Spec.Authentication.AuthType = metricscfgv1beta1.Basic
+	r := &MetricsConfigReconciler{}
+
+	_ = r.validateCredentials(context.Background(), handler, cr, 1440)
+	if previousValidation.err == nil || !strings.Contains(previousValidation.err.Error(), "refusing request") {
+		t.Fatalf("expected the first configuration to be refused, got %v", previousValidation.err)
+	}
+
+	handler.APIURL = api.URL
+	handler.Spec.SourcesAPIPath = "/api/sources/v1.0/"
+	if err := r.validateCredentials(context.Background(), handler, cr, 1440); err != nil {
+		t.Fatalf("corrected api_url must not be blocked by the cached refusal: %v", err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("expected validation to be retried against the api, got %d request(s)", hits.Load())
+	}
+}

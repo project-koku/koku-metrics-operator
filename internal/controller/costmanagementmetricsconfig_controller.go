@@ -90,12 +90,13 @@ type MetricsConfigReconciler struct {
 }
 
 type previousAuthValidation struct {
-	secretName string
-	sourcesURL string
-	username   string
-	password   string
-	err        error
-	timestamp  metav1.Time
+	secretName  string
+	apiURL      string
+	sourcesPath string
+	username    string
+	password    string
+	err         error
+	timestamp   metav1.Time
 }
 
 type serializedAuthMap struct {
@@ -543,10 +544,10 @@ func (r *MetricsConfigReconciler) validateCredentials(ctx context.Context, handl
 		previousValidation = &previousAuthValidation{}
 	}
 
-	sourcesURL := handler.APIURL + handler.Spec.SourcesAPIPath
 	if previousValidation.password == handler.Auth.BasicAuthPassword &&
 		previousValidation.username == handler.Auth.BasicAuthUser &&
-		previousValidation.sourcesURL == sourcesURL &&
+		previousValidation.apiURL == handler.APIURL &&
+		previousValidation.sourcesPath == handler.Spec.SourcesAPIPath &&
 		!checkCycle(log, cycle, previousValidation.timestamp, "credential verification") {
 		return previousValidation.err
 	}
@@ -555,7 +556,8 @@ func (r *MetricsConfigReconciler) validateCredentials(ctx context.Context, handl
 	client := crhchttp.GetClient(handler.Auth.ValidateCert)
 	_, err := sources.GetSources(handler, client)
 
-	previousValidation.sourcesURL = sourcesURL
+	previousValidation.apiURL = handler.APIURL
+	previousValidation.sourcesPath = handler.Spec.SourcesAPIPath
 	previousValidation.username = handler.Auth.BasicAuthUser
 	previousValidation.password = handler.Auth.BasicAuthPassword
 	previousValidation.err = err
