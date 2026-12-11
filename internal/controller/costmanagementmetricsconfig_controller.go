@@ -63,6 +63,9 @@ var (
 
 	sixtyInt64 = int64(60)
 
+	// maxUploadWait caps upload_wait (seconds) so a CR cannot stall the reconcile loop indefinitely.
+	maxUploadWait = int64(600)
+
 	dirCfg             *dirconfig.DirectoryConfig = new(dirconfig.DirectoryConfig)
 	sourceSpec         *metricscfgv1beta1.CloudDotRedHatSourceSpec
 	previousValidation *previousAuthValidation
@@ -87,11 +90,13 @@ type MetricsConfigReconciler struct {
 }
 
 type previousAuthValidation struct {
-	secretName string
-	username   string
-	password   string
-	err        error
-	timestamp  metav1.Time
+	secretName  string
+	apiURL      string
+	sourcesPath string
+	username    string
+	password    string
+	err         error
+	timestamp   metav1.Time
 }
 
 type serializedAuthMap struct {
@@ -204,6 +209,12 @@ func ReflectSpec(r *MetricsConfigReconciler, cr *metricscfgv1beta1.MetricsConfig
 		cr.Status.Upload.UploadWait = &uploadWait
 	}
 
+	// cap the effective value, including one retained in status by an earlier version
+	if *cr.Status.Upload.UploadWait > maxUploadWait {
+		cappedWait := maxUploadWait
+		cr.Status.Upload.UploadWait = &cappedWait
+	}
+
 	// COST-4528: ensure upload_cycle is not less than 60
 	if *cr.Spec.Upload.UploadCycle < 60 {
 		cr.Spec.Upload.UploadCycle = &sixtyInt64
@@ -223,7 +234,9 @@ func ReflectSpec(r *MetricsConfigReconciler, cr *metricscfgv1beta1.MetricsConfig
 	}
 
 	StringReflectSpec(r, cr, &cr.Spec.PrometheusConfig.SvcAddress, &cr.Status.Prometheus.SvcAddress, metricscfgv1beta1.DefaultPrometheusSvcAddress)
-	cr.Status.Prometheus.SkipTLSVerification = cr.Spec.PrometheusConfig.SkipTLSVerification
+	// skip_tls_verification is never honored (the connection carries the operator's service account token), so report the effective value
+	verifyTLS := false
+	cr.Status.Prometheus.SkipTLSVerification = &verifyTLS
 	cr.Status.Prometheus.ContextTimeout = cr.Spec.PrometheusConfig.ContextTimeout
 	cr.Status.Prometheus.DisabledMetricsCollectionCostManagement = cr.Spec.PrometheusConfig.DisableMetricsCollectionCostManagement
 	cr.Status.Prometheus.DisabledMetricsCollectionResourceOptimization = cr.Spec.PrometheusConfig.DisableMetricsCollectionResourceOptimization
@@ -533,6 +546,8 @@ func (r *MetricsConfigReconciler) validateCredentials(ctx context.Context, handl
 
 	if previousValidation.password == handler.Auth.BasicAuthPassword &&
 		previousValidation.username == handler.Auth.BasicAuthUser &&
+		previousValidation.apiURL == handler.APIURL &&
+		previousValidation.sourcesPath == handler.Spec.SourcesAPIPath &&
 		!checkCycle(log, cycle, previousValidation.timestamp, "credential verification") {
 		return previousValidation.err
 	}
@@ -541,6 +556,8 @@ func (r *MetricsConfigReconciler) validateCredentials(ctx context.Context, handl
 	client := crhchttp.GetClient(handler.Auth.ValidateCert)
 	_, err := sources.GetSources(handler, client)
 
+	previousValidation.apiURL = handler.APIURL
+	previousValidation.sourcesPath = handler.Spec.SourcesAPIPath
 	previousValidation.username = handler.Auth.BasicAuthUser
 	previousValidation.password = handler.Auth.BasicAuthPassword
 	previousValidation.err = err
@@ -637,6 +654,14 @@ func filesToUpload(cr *metricscfgv1beta1.MetricsConfig, dirCfg *dirconfig.Direct
 func (r *MetricsConfigReconciler) uploadFiles(authConfig *crhchttp.AuthConfig, cr *metricscfgv1beta1.MetricsConfig, dirCfg *dirconfig.DirectoryConfig, packager *packaging.FilePackager, uploadFiles []string) error {
 	log := log.WithName("uploadFiles")
 
+	ingressURL := cr.Status.APIURL + cr.Status.Upload.IngressAPIPath
+	if err := crhchttp.ValidateFinalURL(cr.Status.APIURL, ingressURL); err != nil {
+		err = fmt.Errorf("refusing to upload: ingress_path: %w", err)
+		log.Error(err, "invalid upload URL")
+		cr.Status.Upload.UploadError = err.Error()
+		return nil
+	}
+
 	log.Info("files ready for upload: " + strings.Join(uploadFiles, ", "))
 	log.Info(fmt.Sprintf("pausing for %d seconds before uploading", *cr.Status.Upload.UploadWait))
 	time.Sleep(time.Duration(*cr.Status.Upload.UploadWait) * time.Second)
@@ -658,7 +683,6 @@ func (r *MetricsConfigReconciler) uploadFiles(authConfig *crhchttp.AuthConfig, c
 			log.Error(err, "failed to set multipart body and headers")
 			return err
 		}
-		ingressURL := cr.Status.APIURL + cr.Status.Upload.IngressAPIPath
 		uploadStatus, uploadTime, requestID, err := crhchttp.Upload(authConfig, contentType, "POST", ingressURL, body, contentLength, manifestInfo, file)
 		cr.Status.Upload.LastUploadStatus = uploadStatus
 		cr.Status.Upload.LastPayloadName = file

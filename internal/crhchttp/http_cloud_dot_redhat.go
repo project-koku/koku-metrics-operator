@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -157,7 +158,21 @@ func GetClient(validateCert bool) HTTPClient {
 		transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
 	}
 
-	return &http.Client{Timeout: 30 * time.Second, Transport: transport}
+	return &http.Client{Timeout: 30 * time.Second, Transport: transport, CheckRedirect: checkRedirect}
+}
+
+// checkRedirect only follows redirects that stay on the scheme and host of the
+// original request, so credentials and payloads cannot be handed to another
+// host by a redirect response. It keeps the default limit of 10 redirects.
+func checkRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	orig := via[0].URL
+	if !strings.EqualFold(req.URL.Scheme, orig.Scheme) || !strings.EqualFold(req.URL.Host, orig.Host) {
+		return fmt.Errorf("refusing to follow redirect to a different host (%s://%s)", req.URL.Scheme, req.URL.Host)
+	}
+	return nil
 }
 
 // ProcessResponse Log response for request and return valid

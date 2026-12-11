@@ -70,8 +70,6 @@ type PrometheusConfig struct {
 	BearerToken config.Secret
 	// CAFile is the ca file
 	CAFile string
-	// SkipTLS skips cert verification
-	SkipTLS bool
 }
 
 func getBearerToken(tokenFile string) (config.Secret, error) {
@@ -135,10 +133,15 @@ func SetPrometheusConfig(ps *metricscfgv1beta1.PrometheusSpec, c *PrometheusColl
 		return fmt.Errorf("service_address must be the OpenShift thanos-querier service (%s or %s); got %q", thanosQuerierSvcHost, thanosQuerierSvcClusterLocalHost, ps.SvcAddress)
 	}
 
+	// The connection carries the operator's service account token, so the server
+	// certificate is always verified; skip_tls_verification is accepted but not honored.
+	if ps.SkipTLSVerification != nil && *ps.SkipTLSVerification {
+		log.Info("prometheus_config.skip_tls_verification is ignored: the thanos-querier certificate is always verified")
+	}
+
 	pCfg := &PrometheusConfig{
 		Address: ps.SvcAddress,
 		CAFile:  filepath.Join(c.serviceaccountPath, certKey),
-		SkipTLS: *ps.SkipTLSVerification,
 	}
 
 	tokenFile := filepath.Join(c.serviceaccountPath, tokenKey)
@@ -158,7 +161,7 @@ func SetPrometheusConnection(c *PrometheusCollector) error {
 	cfg := c.PromCfg
 	promconf := config.HTTPClientConfig{
 		BearerToken: cfg.BearerToken,
-		TLSConfig:   config.TLSConfig{CAFile: cfg.CAFile, InsecureSkipVerify: cfg.SkipTLS},
+		TLSConfig:   config.TLSConfig{CAFile: cfg.CAFile},
 	}
 	roundTripper, err := config.NewRoundTripperFromConfig(promconf, "promconf")
 	if err != nil {

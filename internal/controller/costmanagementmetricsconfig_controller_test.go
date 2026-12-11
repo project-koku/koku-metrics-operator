@@ -582,6 +582,20 @@ var _ = Describe("MetricsConfigController - CRD Handling", Ordered, func() {
 
 				Expect(fetched.Status.Upload.UploadCycle).To(Equal(&sixtyInt64))
 			})
+			It("caps upload_wait at the maximum", func() {
+				tooLong := maxUploadWait + 1_000_000
+				instCopy.Spec.Upload.UploadWait = &tooLong
+				createObject(ctx, instCopy)
+
+				fetched := &metricscfgv1beta1.MetricsConfig{}
+
+				Eventually(func() bool {
+					_ = k8sClient.Get(ctx, types.NamespacedName{Name: instCopy.Name, Namespace: namespace}, fetched)
+					return fetched.Status.ClusterID != ""
+				}, timeout, interval).Should(BeTrue())
+
+				Expect(*fetched.Status.Upload.UploadWait).To(Equal(maxUploadWait))
+			})
 			It("should find service account auth creds for good service account auth CRD case", func() {
 				// Create a valid service account secret
 				instCopy.Spec.APIURL = validTS.URL

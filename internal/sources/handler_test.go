@@ -1163,3 +1163,31 @@ func TestSourceGetOrCreate(t *testing.T) {
 		})
 	}
 }
+
+func TestRequestsRejectPathsThatChangeHost(t *testing.T) {
+	malicious := *handler
+	malicious.Spec.SourcesAPIPath = "@evil.example/api/sources/v1.0/"
+
+	mock := &MockClient{}
+	calls := map[string]func() error{
+		"GetSources": func() error {
+			_, err := GetSources(&malicious, mock)
+			return err
+		},
+		"PostSource": func() error {
+			_, err := PostSource(&malicious, mock, "1")
+			return err
+		},
+	}
+	for name, call := range calls {
+		t.Run(name, func(t *testing.T) {
+			err := call()
+			if err == nil || !strings.Contains(err.Error(), "refusing request") {
+				t.Fatalf("expected the request to be refused, got: %v", err)
+			}
+			if mock.req != nil {
+				t.Fatalf("request was sent to %s", mock.req.URL)
+			}
+		})
+	}
+}
