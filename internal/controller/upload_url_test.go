@@ -144,6 +144,32 @@ func TestUploadFilesValidatesIngressURL(t *testing.T) {
 	}
 }
 
+func TestUploadFilesValidatesIngressURLBeforeWaiting(t *testing.T) {
+	uploadDir := t.TempDir()
+	const file = "payload.tar.gz"
+	writeTestPayload(t, filepath.Join(uploadDir, file))
+	dirCfg := &dirconfig.DirectoryConfig{}
+	dirCfg.Upload.Path = uploadDir
+
+	wait := int64(30)
+	cr := &metricscfgv1beta1.MetricsConfig{}
+	cr.Status.APIURL = "https://console.redhat.com"
+	cr.Status.Upload.IngressAPIPath = "@evil.example/api/ingress/v1/upload"
+	cr.Status.Upload.UploadWait = &wait
+
+	start := time.Now()
+	r := &MetricsConfigReconciler{}
+	if err := r.uploadFiles(&crhchttp.AuthConfig{Authentication: metricscfgv1beta1.Token}, cr, dirCfg, &packaging.FilePackager{DirCfg: dirCfg}, []string{file}); err != nil {
+		t.Fatalf("uploadFiles returned error: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("an invalid ingress URL must be refused before the upload_wait pause, took %s", elapsed)
+	}
+	if !strings.Contains(cr.Status.Upload.UploadError, "refusing to upload") {
+		t.Fatalf("expected a refusal in the status, got %q", cr.Status.Upload.UploadError)
+	}
+}
+
 func TestReflectSpecCapsRetainedUploadWait(t *testing.T) {
 	retained := int64(3600)
 	cycle := int64(360)

@@ -654,6 +654,14 @@ func filesToUpload(cr *metricscfgv1beta1.MetricsConfig, dirCfg *dirconfig.Direct
 func (r *MetricsConfigReconciler) uploadFiles(authConfig *crhchttp.AuthConfig, cr *metricscfgv1beta1.MetricsConfig, dirCfg *dirconfig.DirectoryConfig, packager *packaging.FilePackager, uploadFiles []string) error {
 	log := log.WithName("uploadFiles")
 
+	ingressURL := cr.Status.APIURL + cr.Status.Upload.IngressAPIPath
+	if err := crhchttp.ValidateFinalURL(cr.Status.APIURL, ingressURL); err != nil {
+		err = fmt.Errorf("refusing to upload: ingress_path: %w", err)
+		log.Error(err, "invalid upload URL")
+		cr.Status.Upload.UploadError = err.Error()
+		return nil
+	}
+
 	log.Info("files ready for upload: " + strings.Join(uploadFiles, ", "))
 	log.Info(fmt.Sprintf("pausing for %d seconds before uploading", *cr.Status.Upload.UploadWait))
 	time.Sleep(time.Duration(*cr.Status.Upload.UploadWait) * time.Second)
@@ -666,14 +674,6 @@ func (r *MetricsConfigReconciler) uploadFiles(authConfig *crhchttp.AuthConfig, c
 		if err != nil {
 			log.Error(err, "Could not read file information from tar.gz")
 			continue
-		}
-
-		ingressURL := cr.Status.APIURL + cr.Status.Upload.IngressAPIPath
-		if err := crhchttp.ValidateFinalURL(cr.Status.APIURL, ingressURL); err != nil {
-			err = fmt.Errorf("refusing to upload: ingress_path: %w", err)
-			log.Error(err, "invalid upload URL")
-			cr.Status.Upload.UploadError = err.Error()
-			return nil
 		}
 
 		log.Info(fmt.Sprintf("uploading file: %s", file))
