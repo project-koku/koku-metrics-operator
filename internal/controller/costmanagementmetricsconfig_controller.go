@@ -91,6 +91,7 @@ type MetricsConfigReconciler struct {
 
 type previousAuthValidation struct {
 	secretName string
+	sourcesURL string
 	username   string
 	password   string
 	err        error
@@ -197,11 +198,7 @@ func ReflectSpec(r *MetricsConfigReconciler, cr *metricscfgv1beta1.MetricsConfig
 
 	// set the upload wait to whatever is in the spec, if the spec is defined
 	if cr.Spec.Upload.UploadWait != nil {
-		uploadWait := *cr.Spec.Upload.UploadWait
-		if uploadWait > maxUploadWait {
-			uploadWait = maxUploadWait
-		}
-		cr.Status.Upload.UploadWait = &uploadWait
+		cr.Status.Upload.UploadWait = cr.Spec.Upload.UploadWait
 	}
 
 	// if the status is nil, generate an upload wait
@@ -209,6 +206,12 @@ func ReflectSpec(r *MetricsConfigReconciler, cr *metricscfgv1beta1.MetricsConfig
 		r := rand.New(rand.NewSource(time.Now().UnixNano()))
 		uploadWait := r.Int63() % 35
 		cr.Status.Upload.UploadWait = &uploadWait
+	}
+
+	// cap the effective value, including one retained in status by an earlier version
+	if *cr.Status.Upload.UploadWait > maxUploadWait {
+		cappedWait := maxUploadWait
+		cr.Status.Upload.UploadWait = &cappedWait
 	}
 
 	// COST-4528: ensure upload_cycle is not less than 60
@@ -538,8 +541,10 @@ func (r *MetricsConfigReconciler) validateCredentials(ctx context.Context, handl
 		previousValidation = &previousAuthValidation{}
 	}
 
+	sourcesURL := handler.APIURL + handler.Spec.SourcesAPIPath
 	if previousValidation.password == handler.Auth.BasicAuthPassword &&
 		previousValidation.username == handler.Auth.BasicAuthUser &&
+		previousValidation.sourcesURL == sourcesURL &&
 		!checkCycle(log, cycle, previousValidation.timestamp, "credential verification") {
 		return previousValidation.err
 	}
@@ -548,6 +553,7 @@ func (r *MetricsConfigReconciler) validateCredentials(ctx context.Context, handl
 	client := crhchttp.GetClient(handler.Auth.ValidateCert)
 	_, err := sources.GetSources(handler, client)
 
+	previousValidation.sourcesURL = sourcesURL
 	previousValidation.username = handler.Auth.BasicAuthUser
 	previousValidation.password = handler.Auth.BasicAuthPassword
 	previousValidation.err = err
@@ -658,19 +664,20 @@ func (r *MetricsConfigReconciler) uploadFiles(authConfig *crhchttp.AuthConfig, c
 			continue
 		}
 
-		log.Info(fmt.Sprintf("uploading file: %s", file))
-		// grab the body and the multipart file header
-		body, contentType, contentLength, err := crhchttp.GetMultiPartBodyAndHeaders(filepath.Join(dirCfg.Upload.Path, file))
-		if err != nil {
-			log.Error(err, "failed to set multipart body and headers")
-			return err
-		}
 		ingressURL := cr.Status.APIURL + cr.Status.Upload.IngressAPIPath
 		if err := crhchttp.ValidateFinalURL(cr.Status.APIURL, ingressURL); err != nil {
 			err = fmt.Errorf("refusing to upload: ingress_path: %w", err)
 			log.Error(err, "invalid upload URL")
 			cr.Status.Upload.UploadError = err.Error()
 			return nil
+		}
+
+		log.Info(fmt.Sprintf("uploading file: %s", file))
+		// grab the body and the multipart file header
+		body, contentType, contentLength, err := crhchttp.GetMultiPartBodyAndHeaders(filepath.Join(dirCfg.Upload.Path, file))
+		if err != nil {
+			log.Error(err, "failed to set multipart body and headers")
+			return err
 		}
 		uploadStatus, uploadTime, requestID, err := crhchttp.Upload(authConfig, contentType, "POST", ingressURL, body, contentLength, manifestInfo, file)
 		cr.Status.Upload.LastUploadStatus = uploadStatus

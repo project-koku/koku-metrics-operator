@@ -8,18 +8,22 @@ package controller
 import (
 	"archive/tar"
 	"compress/gzip"
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	metricscfgv1beta1 "github.com/project-koku/koku-metrics-operator/api/v1beta1"
 	"github.com/project-koku/koku-metrics-operator/internal/crhchttp"
 	"github.com/project-koku/koku-metrics-operator/internal/dirconfig"
 	"github.com/project-koku/koku-metrics-operator/internal/packaging"
+	"github.com/project-koku/koku-metrics-operator/internal/sources"
 )
 
 func writeTestPayload(t *testing.T, path string) {
@@ -101,6 +105,7 @@ func TestUploadFilesValidatesIngressURL(t *testing.T) {
 				ValidateCert:      false,
 			}
 
+			goroutinesBefore := runtime.NumGoroutine()
 			r := &MetricsConfigReconciler{}
 			if err := r.uploadFiles(authConfig, cr, dirCfg, &packaging.FilePackager{DirCfg: dirCfg}, []string{file}); err != nil {
 				t.Fatalf("uploadFiles returned error: %v", err)
@@ -127,6 +132,77 @@ func TestUploadFilesValidatesIngressURL(t *testing.T) {
 			if _, err := os.Stat(filepath.Join(uploadDir, file)); err != nil {
 				t.Fatalf("payload must be kept for a later retry: %v", err)
 			}
+			// a refused upload must not leave a multipart writer goroutine (and its open file) behind
+			deadline := time.Now().Add(2 * time.Second)
+			for runtime.NumGoroutine() > goroutinesBefore && time.Now().Before(deadline) {
+				time.Sleep(20 * time.Millisecond)
+			}
+			if n := runtime.NumGoroutine(); n > goroutinesBefore {
+				t.Fatalf("goroutines leaked by the refused upload: before=%d after=%d", goroutinesBefore, n)
+			}
 		})
+	}
+}
+
+func TestReflectSpecCapsRetainedUploadWait(t *testing.T) {
+	retained := int64(3600)
+	cycle := int64(360)
+	toggle, validate, skipTLS := true, true, false
+	cr := &metricscfgv1beta1.MetricsConfig{}
+	cr.Spec.Upload.UploadCycle = &cycle
+	cr.Spec.Upload.UploadToggle = &toggle
+	cr.Spec.Upload.ValidateCert = &validate
+	cr.Spec.PrometheusConfig.SkipTLSVerification = &skipTLS
+	cr.Status.Upload.UploadWait = &retained
+
+	ReflectSpec(&MetricsConfigReconciler{}, cr)
+
+	if got := *cr.Status.Upload.UploadWait; got != maxUploadWait {
+		t.Fatalf("retained status upload_wait = %d, want %d", got, maxUploadWait)
+	}
+	if retained != 3600 {
+		t.Fatalf("the original value must not be mutated, got %d", retained)
+	}
+}
+
+func TestValidateCredentialsRetriesAfterSourcesPathChange(t *testing.T) {
+	var hits atomic.Int32
+	api := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_, _ = w.Write([]byte(`{"meta":{"count":0},"data":[]}`))
+	}))
+	defer api.Close()
+
+	previousValidation = nil
+	defer func() { previousValidation = nil }()
+
+	handler := &sources.SourceHandler{
+		APIURL: api.URL,
+		Auth: &crhchttp.AuthConfig{
+			Authentication:    metricscfgv1beta1.Basic,
+			BasicAuthUser:     "user",
+			BasicAuthPassword: "pass",
+		},
+		Spec: metricscfgv1beta1.CloudDotRedHatSourceStatus{SourcesAPIPath: "@other.example/api/sources/v1.0/"},
+	}
+	cr := &metricscfgv1beta1.MetricsConfig{}
+	cr.Spec.Authentication.AuthType = metricscfgv1beta1.Basic
+	r := &MetricsConfigReconciler{}
+
+	// non-401 errors are not surfaced by validateCredentials, but are cached in previousValidation
+	_ = r.validateCredentials(context.Background(), handler, cr, 1440)
+	if previousValidation.err == nil || !strings.Contains(previousValidation.err.Error(), "refusing request") {
+		t.Fatalf("expected the malicious sources_path to be refused, got %v", previousValidation.err)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("no request may be sent for a refused URL, got %d", hits.Load())
+	}
+
+	handler.Spec.SourcesAPIPath = "/api/sources/v1.0/"
+	if err := r.validateCredentials(context.Background(), handler, cr, 1440); err != nil {
+		t.Fatalf("corrected sources_path must not be blocked by the cached refusal: %v", err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("expected validation to be retried against the api, got %d request(s)", hits.Load())
 	}
 }
