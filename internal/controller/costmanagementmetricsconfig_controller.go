@@ -63,6 +63,9 @@ var (
 
 	sixtyInt64 = int64(60)
 
+	// maxUploadWait caps upload_wait (seconds) so a CR cannot stall the reconcile loop indefinitely.
+	maxUploadWait = int64(600)
+
 	dirCfg             *dirconfig.DirectoryConfig = new(dirconfig.DirectoryConfig)
 	sourceSpec         *metricscfgv1beta1.CloudDotRedHatSourceSpec
 	previousValidation *previousAuthValidation
@@ -194,7 +197,11 @@ func ReflectSpec(r *MetricsConfigReconciler, cr *metricscfgv1beta1.MetricsConfig
 
 	// set the upload wait to whatever is in the spec, if the spec is defined
 	if cr.Spec.Upload.UploadWait != nil {
-		cr.Status.Upload.UploadWait = cr.Spec.Upload.UploadWait
+		uploadWait := *cr.Spec.Upload.UploadWait
+		if uploadWait > maxUploadWait {
+			uploadWait = maxUploadWait
+		}
+		cr.Status.Upload.UploadWait = &uploadWait
 	}
 
 	// if the status is nil, generate an upload wait
@@ -659,6 +666,12 @@ func (r *MetricsConfigReconciler) uploadFiles(authConfig *crhchttp.AuthConfig, c
 			return err
 		}
 		ingressURL := cr.Status.APIURL + cr.Status.Upload.IngressAPIPath
+		if err := crhchttp.ValidateFinalURL(cr.Status.APIURL, ingressURL); err != nil {
+			err = fmt.Errorf("refusing to upload: ingress_path: %w", err)
+			log.Error(err, "invalid upload URL")
+			cr.Status.Upload.UploadError = err.Error()
+			return nil
+		}
 		uploadStatus, uploadTime, requestID, err := crhchttp.Upload(authConfig, contentType, "POST", ingressURL, body, contentLength, manifestInfo, file)
 		cr.Status.Upload.LastUploadStatus = uploadStatus
 		cr.Status.Upload.LastPayloadName = file

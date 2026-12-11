@@ -118,6 +118,9 @@ type SourceHandler struct {
 func (s *sourceGetReq) getRequest(handler *SourceHandler) ([]byte, error) {
 	log := log.WithName("getRequest")
 	uri := s.root + s.endpoint
+	if err := crhchttp.ValidateFinalURL(handler.APIURL, uri); err != nil {
+		return nil, fmt.Errorf("refusing request for %s from Sources API: sources_path: %w", s.errKey, err)
+	}
 	req, err := crhchttp.SetupRequest(handler.Auth, "", "GET", uri, &bytes.Buffer{})
 	if err != nil {
 		return nil, fmt.Errorf("failed to construct request for %s from Sources API: %v", s.errKey, err)
@@ -136,6 +139,9 @@ func (s *sourceGetReq) getRequest(handler *SourceHandler) ([]byte, error) {
 func (s *sourcePostReq) jsonRequest(handler *SourceHandler) ([]byte, error) {
 	log := log.WithName("jsonRequest")
 	uri := s.root + s.endpoint
+	if err := crhchttp.ValidateFinalURL(handler.APIURL, uri); err != nil {
+		return nil, fmt.Errorf("refusing request for %s with the Sources API: sources_path: %w", s.errKey, err)
+	}
 	jsonValue, err := json.Marshal(s.values)
 	if err != nil {
 		return nil, fmt.Errorf("failed to construct body for call to create an Integration with the Sources API: %v", err)
