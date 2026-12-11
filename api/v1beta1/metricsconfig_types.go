@@ -199,9 +199,9 @@ type PrometheusSpec struct {
 	// +kubebuilder:default=`https://thanos-querier.openshift-monitoring.svc:9091`
 	SvcAddress string `json:"service_address"`
 
-	// SkipTLSVerification controls whether the thanos-querier TLS certificate is verified.
-	// Set to true only when the cluster CA cannot validate the monitoring endpoint certificate.
-	// The default is false.
+	// SkipTLSVerification is deprecated and ignored. The thanos-querier TLS certificate is always
+	// verified because the connection carries the operator's service account token.
+	// The field is kept for backward compatibility.
 	// +kubebuilder:default=false
 	SkipTLSVerification *bool `json:"skip_tls_verification"`
 }
@@ -445,7 +445,7 @@ type PrometheusStatus struct {
 	// SvcAddress is the internal thanos-querier address.
 	SvcAddress string `json:"service_address,omitempty"`
 
-	// SkipTLSVerification is a field of CostManagementMetricsConfigStatus to represent if the thanos-querier endpoint must be certificate validated.
+	// SkipTLSVerification is a field of CostManagementMetricsConfigStatus. It is always false: the thanos-querier certificate is always verified.
 	SkipTLSVerification *bool `json:"skip_tls_verification,omitempty"`
 }
 

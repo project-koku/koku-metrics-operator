@@ -694,7 +694,6 @@ func TestSetPrometheusConfig(t *testing.T) {
 			tokenKey: true,
 			want: &PrometheusConfig{
 				Address:     promSvcAddress,
-				SkipTLS:     true,
 				BearerToken: config.Secret([]byte("this-is-token-data")),
 				CAFile:      filepath.Join(secretsPath, certKey),
 			},
@@ -715,7 +714,6 @@ func TestSetPrometheusConfig(t *testing.T) {
 			tokenKey: true,
 			want: &PrometheusConfig{
 				Address:     promSvcAddress,
-				SkipTLS:     true,
 				BearerToken: config.Secret([]byte("this-is-token-data")),
 				CAFile:      filepath.Join(secretsPath, certKey),
 			},

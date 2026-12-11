@@ -161,9 +161,9 @@ spec:
                   skip_tls_verification:
                     default: false
                     description: |-
-                      SkipTLSVerification controls whether the thanos-querier TLS certificate is verified.
-                      Set to true only when the cluster CA cannot validate the monitoring endpoint certificate.
-                      The default is false.
+                      SkipTLSVerification is deprecated and ignored. The thanos-querier TLS certificate is always
+                      verified because the connection carries the operator's service account token.
+                      The field is kept for backward compatibility.
                     type: boolean
                 required:
                 - service_address
@@ -908,9 +908,9 @@ spec:
                     description: SvcAddress is the internal thanos-querier address.
                     type: string
                   skip_tls_verification:
-                    description: SkipTLSVerification is a field of CostManagementMetricsConfigStatus
-                      to represent if the thanos-querier endpoint must be certificate
-                      validated.
+                    description: 'SkipTLSVerification is a field of CostManagementMetricsConfigStatus.
+                      It is always false: the thanos-querier certificate is always
+                      verified.'
                     type: boolean
                 required:
                 - prometheus_configured

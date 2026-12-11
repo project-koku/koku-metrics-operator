@@ -16,7 +16,7 @@ spec:
     max_size: int # default=100, max size in Megabytes for packaged files
   prometheus_config:
     service_address: string # default=https://thanos-querier.openshift-monitoring.svc:9091, route to thanos-querier
-    skip_tls_verification: bool # default=false, do TLS verification for prometheus queries
+    skip_tls_verification: bool # deprecated and ignored: TLS verification for prometheus queries is always done
   source:
     sources_path: string # default=/api/sources/v1.0/, path to sources API
     name: string # name of source in console.redhat.com
