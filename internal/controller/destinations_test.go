@@ -22,6 +22,7 @@ func TestPinLegacyDestinations(t *testing.T) {
 		name        string
 		statusAPI   string
 		statusToken string
+		statusAuth  metricscfgv1beta1.AuthenticationType
 		existing    *metricscfgv1beta1.LegacyDestinationsStatus
 		want        metricscfgv1beta1.LegacyDestinationsStatus
 	}{
@@ -39,7 +40,15 @@ func TestPinLegacyDestinations(t *testing.T) {
 			name:        "existing on-premise CR is grandfathered",
 			statusAPI:   onPremAPI,
 			statusToken: onPremToken,
+			statusAuth:  metricscfgv1beta1.ServiceAccount,
 			want:        metricscfgv1beta1.LegacyDestinationsStatus{APIURL: onPremAPI, TokenURL: onPremToken},
+		},
+		{
+			name:        "token_url of a non service-account CR is not grandfathered",
+			statusAPI:   onPremAPI,
+			statusToken: "https://unused-idp.example/token",
+			statusAuth:  metricscfgv1beta1.Basic,
+			want:        metricscfgv1beta1.LegacyDestinationsStatus{APIURL: onPremAPI},
 		},
 		{
 			name:        "already pinned CR is not re-pinned when the status changes",
@@ -54,6 +63,7 @@ func TestPinLegacyDestinations(t *testing.T) {
 			cr := &metricscfgv1beta1.MetricsConfig{}
 			cr.Status.APIURL = tt.statusAPI
 			cr.Status.Authentication.TokenURL = tt.statusToken
+			cr.Status.Authentication.AuthType = tt.statusAuth
 			cr.Status.LegacyDestinations = tt.existing
 			pinLegacyDestinations(cr)
 			if cr.Status.LegacyDestinations == nil {
@@ -112,4 +122,26 @@ func TestCheckDestination(t *testing.T) {
 func mustParse(data string) destinations.Allowlist {
 	al, _ := destinations.Parse(data)
 	return al
+}
+
+func TestIsDefaultAPIURL(t *testing.T) {
+	tests := []struct {
+		url  string
+		want bool
+	}{
+		{metricscfgv1beta1.DefaultAPIURL, true},
+		{metricscfgv1beta1.DefaultAPIURL + "/", true},
+		{metricscfgv1beta1.DefaultAPIURL + ":443", true},
+		{metricscfgv1beta1.OldDefaultAPIURL, true},
+		{"http://console.redhat.com", false},
+		{"https://console.redhat.com.evil.example", false},
+		{"https://console.redhat.com:8443", false},
+		{"https://gateway.onprem.example", false},
+		{"", false},
+	}
+	for _, tt := range tests {
+		if got := isDefaultAPIURL(tt.url); got != tt.want {
+			t.Errorf("isDefaultAPIURL(%q) = %v, want %v", tt.url, got, tt.want)
+		}
+	}
 }

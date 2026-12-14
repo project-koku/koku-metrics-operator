@@ -18,6 +18,14 @@ func isDefaultTokenURL(tokenURL string) bool {
 	return strings.TrimRight(tokenURL, "/") == strings.TrimRight(metricscfgv1beta1.DefaultTokenURL, "/")
 }
 
+// isDefaultAPIURL compares origins, so that an explicit default port still matches a Red Hat default.
+func isDefaultAPIURL(apiURL string) bool {
+	if isAllowedApiUrl(apiURL) {
+		return true
+	}
+	return sameOrigin(apiURL, metricscfgv1beta1.DefaultAPIURL) || sameOrigin(apiURL, metricscfgv1beta1.OldDefaultAPIURL)
+}
+
 func sameOrigin(a, b string) bool {
 	oa, err := destinations.Origin(a)
 	if err != nil {
@@ -40,7 +48,8 @@ func pinLegacyDestinations(cr *metricscfgv1beta1.MetricsConfig) {
 		if !isAllowedApiUrl(cr.Status.APIURL) {
 			legacy.APIURL = cr.Status.APIURL
 		}
-		if tokenURL := cr.Status.Authentication.TokenURL; tokenURL != "" && !isDefaultTokenURL(tokenURL) {
+		// the token_url is only in use, and therefore only grandfathered, with service-account auth
+		if tokenURL := cr.Status.Authentication.TokenURL; cr.Status.Authentication.AuthType == metricscfgv1beta1.ServiceAccount && tokenURL != "" && !isDefaultTokenURL(tokenURL) {
 			legacy.TokenURL = tokenURL
 		}
 	}
@@ -76,7 +85,7 @@ func checkDestination(field, rawURL, legacyURL string, allowlist destinations.Al
 func (r *MetricsConfigReconciler) checkDestinations(ctx context.Context, cr *metricscfgv1beta1.MetricsConfig) (string, error) {
 	log := log.WithName("checkDestinations")
 
-	apiCustom := !isAllowedApiUrl(cr.Status.APIURL)
+	apiCustom := !isDefaultAPIURL(cr.Status.APIURL)
 	tokenCustom := cr.Status.Authentication.AuthType == metricscfgv1beta1.ServiceAccount &&
 		!isDefaultTokenURL(cr.Status.Authentication.TokenURL)
 	if !apiCustom && !tokenCustom {

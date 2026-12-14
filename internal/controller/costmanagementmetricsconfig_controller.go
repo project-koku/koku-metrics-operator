@@ -470,6 +470,8 @@ func (r *MetricsConfigReconciler) setAuthentication(ctx context.Context, authCon
 			authConfig.BearerTokenString = ""
 			cr.Status.Authentication.AuthenticationCredentialsFound = &falseDef
 			cr.Status.Authentication.AuthErrorMessage = err.Error()
+			// force a fresh credential validation once the destination is approved
+			previousValidation = nil
 			return err
 		}
 		cr.Status.Authentication.DeprecationNotice = notice
