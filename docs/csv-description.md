@@ -19,6 +19,13 @@ The Koku Metrics Operator (`koku-metrics-operator`) collects the metrics require
 * PersistentVolumeClaim (PVC) configuration: The CostManagementMetricsConfig CR can accept a PVC definition and the operator will create and mount the PVC. If one is not provided, a default PVC will be created.
 * Restricted network installation: this operator can function on a restricted network. In this mode, the operator stores the packaged reports for manual retrieval.
 
+## New in v4.6.0:
+* Hardened validation of the upload and Sources API request URLs (including redirects) so they stay on the host of the configured `api_url`.
+* The thanos-querier TLS certificate is now always verified. `prometheus_config.skip_tls_verification` is deprecated and ignored (the field is kept for backward compatibility).
+* Limited `upload_wait` to a maximum of 600 seconds.
+* Updated the CRD field documentation to describe the `api_url`, `token_url`, `ingress_path` and `sources_path` overrides for non-Red Hat (for example on-premise) endpoints as supported configuration, replacing the previous "FOR DEVELOPMENT ONLY" labels.
+* Updated dependencies.
+
 ## New in v4.5.0:
 * Restricted token (pull-secret) authentication to approved Red Hat Cost Management API endpoints; custom `api_url` deployments must use `service-account` authentication.
 * Restricted Prometheus `service_address` to the in-cluster OpenShift `thanos-querier` service.
