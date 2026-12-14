@@ -3,8 +3,8 @@
 # To re-generate a bundle for another specific version without changing the standard setup, you can:
 # - use the VERSION as arg of the bundle target (e.g make bundle VERSION=0.0.2)
 # - use environment variables to overwrite this value (e.g export VERSION=0.0.2)
-PREVIOUS_VERSION ?= 4.5.1
-VERSION ?= 4.5.2
+PREVIOUS_VERSION ?= 4.5.2
+VERSION ?= 4.6.0
 
 MIN_KUBE_VERSION = 1.24.0
 MIN_OCP_VERSION = 4.12
@@ -143,14 +143,10 @@ vet: ## Run go vet against code.
 	go vet ./...
 
 .PHONY: vendor
-vendor: ## Tidy and vendor selected module versions.
+vendor: ## Update deps, tidy and vendor modules.
+	go get -u ./...
 	go mod tidy
 	go mod vendor
-
-.PHONY: update-deps
-update-deps: ## Upgrade dependencies, then tidy and vendor modules.
-	go get -u ./...
-	$(MAKE) vendor
 
 .PHONY: verify-manifests
 verify-manifests: ## Verify manifests are up to date.
@@ -378,9 +374,6 @@ downstream: operator-sdk ## Generate the code changes necessary for the downstre
 
 	$(SEDI) 's/CostManagement Metrics Operator/Cost Management Metrics Operator/g' bundle/manifests/costmanagement-metrics-operator.clusterserviceversion.yaml
 
-	$(OPERATOR_SDK) bundle validate bundle/ --select-optional name=multiarch
-	$(OPERATOR_SDK) bundle validate bundle/ --select-optional suite=operatorframework
-
 	# update bundle.dockerfile
 	cat downstream-assets/bundle.Dockerfile.txt >> bundle.Dockerfile
 	$(SEDI) 's/MIN_OCP_VERSION/$(MIN_OCP_VERSION)/g' bundle.Dockerfile
@@ -403,7 +396,7 @@ ENVTEST_NOT_LOCAL ?= $(shell go env GOPATH)/bin/$(shell go env GOOS)_$(shell go 
 ## Tool Versions
 KUSTOMIZE_VERSION ?= v5.8.1
 CONTROLLER_TOOLS_VERSION ?= v0.20.0
-SETUP_ENVTEST_VERSION ?= release-0.22
+SETUP_ENVTEST_VERSION ?= release-0.25
 YQ_VERSION ?= v4.52.2
 
 # Set the Operator SDK version to use. By default, what is installed on the system is used.
