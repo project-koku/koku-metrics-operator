@@ -39,8 +39,8 @@ metadata:
     capabilities: Seamless Upgrades
     categories: Monitoring
     certified: "false"
-    containerImage: quay.io/project-koku/koku-metrics-operator@sha256:ed8c8d034ae9bd6b790272912f9de30dcf417d5e3fe1857352598beaa3495d51
-    createdAt: "2026-09-28T11:15:23Z"
+    containerImage: quay.io/project-koku/koku-metrics-operator@sha256:0542b7ef66f72223bcf7f5d33000a33cb21736047fd75cdd104a71b1e03e61c8
+    createdAt: "2026-12-14T17:07:35Z"
     description: A Golang-based OpenShift Operator that generates and uploads OpenShift usage metrics to cost management.
     features.operators.openshift.io/cnf: "false"
     features.operators.openshift.io/cni: "false"
@@ -103,7 +103,7 @@ metadata:
     operatorframework.io/arch.ppc64le: supported
     operatorframework.io/arch.s390x: supported
     operatorframework.io/os.linux: supported
-  name: koku-metrics-operator.v4.5.0
+  name: koku-metrics-operator.v4.6.0
   namespace: placeholder
 spec:
   apiservicedefinitions: {}
@@ -135,6 +135,13 @@ spec:
     * The operator can create an integration in console.redhat.com. An integration is required for Cost Management to process the uploaded packages.
     * PersistentVolumeClaim (PVC) configuration: The CostManagementMetricsConfig CR can accept a PVC definition and the operator will create and mount the PVC. If one is not provided, a default PVC will be created.
     * Restricted network installation: this operator can function on a restricted network. In this mode, the operator stores the packaged reports for manual retrieval.
+
+    ## New in v4.6.0:
+    * Hardened validation of the upload and Sources API request URLs (including redirects) so they stay on the host of the configured `api_url`.
+    * The thanos-querier TLS certificate is now always verified. `prometheus_config.skip_tls_verification` is deprecated and ignored (the field is kept for backward compatibility).
+    * Limited `upload_wait` to a maximum of 600 seconds.
+    * Updated the CRD field documentation to describe the `api_url`, `token_url`, `ingress_path` and `sources_path` overrides for non-Red Hat (for example on-premise) endpoints as supported configuration, replacing the previous "FOR DEVELOPMENT ONLY" labels.
+    * Updated dependencies.
 
     ## New in v4.5.0:
     * Restricted token (pull-secret) authentication to approved Red Hat Cost Management API endpoints; custom `api_url` deployments must use `service-account` authentication.
@@ -586,7 +593,7 @@ spec:
                         valueFrom:
                           fieldRef:
                             fieldPath: metadata.annotations['olm.targetNamespaces']
-                    image: quay.io/project-koku/koku-metrics-operator@sha256:ed8c8d034ae9bd6b790272912f9de30dcf417d5e3fe1857352598beaa3495d51
+                    image: quay.io/project-koku/koku-metrics-operator@sha256:0542b7ef66f72223bcf7f5d33000a33cb21736047fd75cdd104a71b1e03e61c8
                     livenessProbe:
                       httpGet:
                         path: /healthz
@@ -750,8 +757,8 @@ spec:
   minKubeVersion: 1.24.0
   provider:
     name: Red Hat
-  version: 4.5.0
+  version: 4.6.0
   relatedImages:
     - name: koku-metrics-operator
-      image: quay.io/project-koku/koku-metrics-operator@sha256:ed8c8d034ae9bd6b790272912f9de30dcf417d5e3fe1857352598beaa3495d51
-  replaces: koku-metrics-operator.v4.4.1
+      image: quay.io/project-koku/koku-metrics-operator@sha256:0542b7ef66f72223bcf7f5d33000a33cb21736047fd75cdd104a71b1e03e61c8
+  replaces: koku-metrics-operator.v4.5.0
