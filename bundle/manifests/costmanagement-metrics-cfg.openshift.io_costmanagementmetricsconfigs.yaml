@@ -163,9 +163,9 @@ spec:
                   skip_tls_verification:
                     default: false
                     description: |-
-                      SkipTLSVerification controls whether the thanos-querier TLS certificate is verified.
-                      Set to true only when the cluster CA cannot validate the monitoring endpoint certificate.
-                      The default is false.
+                      SkipTLSVerification is deprecated and ignored. The thanos-querier TLS certificate is always
+                      verified because the connection carries the operator's service account token.
+                      The field is kept for backward compatibility.
                     type: boolean
                 required:
                 - service_address
@@ -317,8 +317,8 @@ spec:
                           * An existing PVC (PersistentVolumeClaim)
                           If the provisioner or an external controller can support the specified data source,
                           it will create a new volume based on the contents of the specified data source.
-                          When the AnyVolumeDataSource feature gate is enabled, dataSource contents will be copied to dataSourceRef,
-                          and dataSourceRef contents will be copied to dataSource when dataSourceRef.namespace is not specified.
+                          dataSource contents will be copied to dataSourceRef, and dataSourceRef contents will be
+                          copied to dataSource when dataSourceRef.namespace is not specified.
                           If the namespace is specified, then dataSourceRef will not be copied to dataSource.
                         properties:
                           apiGroup:
@@ -361,7 +361,6 @@ spec:
                             specified.
                           * While dataSource only allows local objects, dataSourceRef allows objects
                             in any namespaces.
-                          (Beta) Using this field requires the AnyVolumeDataSource feature gate to be enabled.
                           (Alpha) Using the namespace field of dataSourceRef requires the CrossNamespaceVolumeDataSource feature gate to be enabled.
                         properties:
                           apiGroup:
@@ -675,8 +674,8 @@ spec:
                           * An existing PVC (PersistentVolumeClaim)
                           If the provisioner or an external controller can support the specified data source,
                           it will create a new volume based on the contents of the specified data source.
-                          When the AnyVolumeDataSource feature gate is enabled, dataSource contents will be copied to dataSourceRef,
-                          and dataSourceRef contents will be copied to dataSource when dataSourceRef.namespace is not specified.
+                          dataSource contents will be copied to dataSourceRef, and dataSourceRef contents will be
+                          copied to dataSource when dataSourceRef.namespace is not specified.
                           If the namespace is specified, then dataSourceRef will not be copied to dataSource.
                         properties:
                           apiGroup:
@@ -719,7 +718,6 @@ spec:
                             specified.
                           * While dataSource only allows local objects, dataSourceRef allows objects
                             in any namespaces.
-                          (Beta) Using this field requires the AnyVolumeDataSource feature gate to be enabled.
                           (Alpha) Using the namespace field of dataSourceRef requires the CrossNamespaceVolumeDataSource feature gate to be enabled.
                         properties:
                           apiGroup:
@@ -912,9 +910,9 @@ spec:
                     description: SvcAddress is the internal thanos-querier address.
                     type: string
                   skip_tls_verification:
-                    description: SkipTLSVerification is a field of CostManagementMetricsConfigStatus
-                      to represent if the thanos-querier endpoint must be certificate
-                      validated.
+                    description: 'SkipTLSVerification is a field of CostManagementMetricsConfigStatus.
+                      It is always false: the thanos-querier certificate is always
+                      verified.'
                     type: boolean
                 required:
                 - prometheus_configured
@@ -1061,3 +1059,9 @@ spec:
     storage: true
     subresources:
       status: {}
+status:
+  acceptedNames:
+    kind: ""
+    plural: ""
+  conditions: null
+  storedVersions: null
