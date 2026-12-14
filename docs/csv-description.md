@@ -19,6 +19,23 @@ The Koku Metrics Operator (`koku-metrics-operator`) collects the metrics require
 * PersistentVolumeClaim (PVC) configuration: The CostManagementMetricsConfig CR can accept a PVC definition and the operator will create and mount the PVC. If one is not provided, a default PVC will be created.
 * Restricted network installation: this operator can function on a restricted network. In this mode, the operator stores the packaged reports for manual retrieval.
 
+## Custom `api_url` and `token_url` require cluster-administrator approval
+A `CostManagementMetricsConfig` that sends data to a destination other than the Red Hat defaults (a custom `api_url`, or a custom `token_url` with `service-account` authentication) is only accepted when a cluster administrator approves that destination. The approved destinations are listed, one origin (`scheme://host[:port]`) per line, in the `allowed_urls` key of the `koku-metrics-operator-allowed-destinations` ConfigMap in the `openshift-config` namespace. Users that only hold the namespace `edit` role cannot write to that namespace. Paths, wildcards and credentials in the URL are not supported; the port must match, and an omitted port means 80 for `http` and 443 for `https`.
+```yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: koku-metrics-operator-allowed-destinations
+  namespace: openshift-config
+data:
+  allowed_urls: |
+    # ingress gateway (api_url)
+    https://gateway.example.com
+    # identity provider (token_url)
+    https://keycloak.example.com:8443
+```
+A custom destination that was already in use before this ConfigMap was introduced keeps working, and the CR status reports a deprecation notice until the destination is listed. A new or changed custom destination that is not listed is refused: the CR status reports `credentials_found: false` with the reason in `error`, and nothing is sent.
+
 ## New in v4.5.0:
 * Restricted token (pull-secret) authentication to approved Red Hat Cost Management API endpoints; custom `api_url` deployments must use `service-account` authentication.
 * Restricted Prometheus `service_address` to the in-cluster OpenShift `thanos-querier` service.

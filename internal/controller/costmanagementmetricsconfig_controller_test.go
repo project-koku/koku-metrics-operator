@@ -30,6 +30,7 @@ import (
 
 	metricscfgv1beta1 "github.com/project-koku/koku-metrics-operator/api/v1beta1"
 	"github.com/project-koku/koku-metrics-operator/internal/collector"
+	"github.com/project-koku/koku-metrics-operator/internal/destinations"
 	"github.com/project-koku/koku-metrics-operator/internal/dirconfig"
 	"github.com/project-koku/koku-metrics-operator/internal/mocks"
 	"github.com/project-koku/koku-metrics-operator/internal/storage"
@@ -618,6 +619,51 @@ var _ = Describe("MetricsConfigController - CRD Handling", Ordered, func() {
 				Expect(fetched.Status.Authentication.ValidBasicAuth).To(BeNil())
 				Expect(fetched.Status.APIURL).To(Equal(validTS.URL))
 				Expect(fetched.Status.ClusterID).To(Equal(clusterID))
+			})
+
+			It("should refuse a custom api_url that the administrator has not approved", func() {
+				unlistedURL := "https://unlisted.example.com:8443"
+				instCopy.Spec.APIURL = unlistedURL
+				instCopy.Spec.Authentication.TokenURL = validTS.URL
+				instCopy.Spec.Authentication.AuthType = metricscfgv1beta1.ServiceAccount
+				instCopy.Spec.Authentication.AuthenticationSecretName = serviceAccountSecretName
+				instCopy.Spec.Source.SourceName = "test-source"
+				instCopy.Spec.Source.CreateSource = &falseValue
+
+				createObject(ctx, instCopy)
+
+				fetched := &metricscfgv1beta1.MetricsConfig{}
+				Eventually(func() bool {
+					_ = k8sClient.Get(ctx, types.NamespacedName{Name: instCopy.Name, Namespace: namespace}, fetched)
+					return fetched.Status.Authentication.AuthErrorMessage != ""
+				}, timeout, interval).Should(BeTrue())
+
+				Expect(fetched.Status.APIURL).To(Equal(unlistedURL))
+				Expect(*fetched.Status.Authentication.AuthenticationCredentialsFound).To(BeFalse())
+				Expect(fetched.Status.Authentication.AuthErrorMessage).To(ContainSubstring("not an approved destination"))
+				Expect(fetched.Status.Authentication.AuthErrorMessage).To(ContainSubstring(destinations.ConfigMapName))
+				Expect(fetched.Status.Upload.LastUploadStatus).To(BeEmpty())
+				Expect(fetched.Status.LegacyDestinations).ToNot(BeNil())
+				Expect(fetched.Status.LegacyDestinations.APIURL).To(BeEmpty())
+			})
+
+			It("should refuse a custom token_url that the administrator has not approved", func() {
+				instCopy.Spec.APIURL = validTS.URL
+				instCopy.Spec.Authentication.TokenURL = "https://unlisted-idp.example.com/token"
+				instCopy.Spec.Authentication.AuthType = metricscfgv1beta1.ServiceAccount
+				instCopy.Spec.Authentication.AuthenticationSecretName = serviceAccountSecretName
+
+				createObject(ctx, instCopy)
+
+				fetched := &metricscfgv1beta1.MetricsConfig{}
+				Eventually(func() bool {
+					_ = k8sClient.Get(ctx, types.NamespacedName{Name: instCopy.Name, Namespace: namespace}, fetched)
+					return fetched.Status.Authentication.AuthErrorMessage != ""
+				}, timeout, interval).Should(BeTrue())
+
+				Expect(*fetched.Status.Authentication.AuthenticationCredentialsFound).To(BeFalse())
+				Expect(fetched.Status.Authentication.AuthErrorMessage).To(ContainSubstring("token_url"))
+				Expect(fetched.Status.Authentication.AuthErrorMessage).To(ContainSubstring("not an approved destination"))
 			})
 
 			It("should handle missing service account auth secret", func() {

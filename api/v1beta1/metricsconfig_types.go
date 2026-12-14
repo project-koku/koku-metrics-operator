@@ -517,6 +517,23 @@ type CostManagementMetricsConfigStatus struct {
 
 	// PersistentVolumeClaim is a field of CostManagementMetricsConfig to represent a PVC.
 	PersistentVolumeClaim *EmbeddedPersistentVolumeClaim `json:"persistent_volume_claim,omitempty"`
+
+	// LegacyDestinations records the custom api_url and token_url that were already in use
+	// when the operator first evaluated the destination allowlist. They keep working, with a
+	// warning, until a cluster administrator adds them to the allowlist ConfigMap.
+	// +optional
+	LegacyDestinations *LegacyDestinationsStatus `json:"legacy_destinations,omitempty"`
+}
+
+// LegacyDestinationsStatus holds the custom destinations that predate the destination allowlist.
+type LegacyDestinationsStatus struct {
+	// APIURL is the custom api_url in use before the allowlist was introduced.
+	// +optional
+	APIURL string `json:"api_url,omitempty"`
+
+	// TokenURL is the custom token_url in use before the allowlist was introduced.
+	// +optional
+	TokenURL string `json:"token_url,omitempty"`
 }
 
 // +kubebuilder:object:root=true

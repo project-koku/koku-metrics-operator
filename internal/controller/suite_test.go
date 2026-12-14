@@ -40,6 +40,7 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	metricscfgv1beta1 "github.com/project-koku/koku-metrics-operator/api/v1beta1"
+	"github.com/project-koku/koku-metrics-operator/internal/destinations"
 	"github.com/project-koku/koku-metrics-operator/internal/dirconfig"
 	"github.com/project-koku/koku-metrics-operator/internal/testutils"
 	// +kubebuilder:scaffold:imports
@@ -517,6 +518,14 @@ func clusterPrep(ctx context.Context) {
 		testutils.CreateCertificate(secretsPath, "service-ca.crt")
 		testutils.CreateToken(secretsPath, "token")
 	}
+
+	// the mock servers stand in for the on-premise destinations a cluster administrator approves
+	createObject(ctx, &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: destinations.ConfigMapName, Namespace: destinations.Namespace},
+		Data: map[string]string{
+			destinations.ConfigMapKey: strings.Join([]string{validTS.URL, unauthorizedTS.URL, expiredCredsTS.URL}, "\n"),
+		},
+	})
 }
 
 var _ = AfterSuite(func() {

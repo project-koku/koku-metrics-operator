@@ -80,7 +80,7 @@ Defines the `CostManagementMetricsConfig` custom resource that configures the op
 - **`upload`**: Upload schedule, validation, and API path
 - **`packaging`**: Max file size and report retention
 - **`source`**: Sources API integration settings
-- **`api_url`** (optional): Override the Cost Management API/Ingress base URL (default `https://console.redhat.com`; set for non-Red Hat / on-prem endpoints)
+- **`api_url`** (optional): Override the Cost Management API/Ingress base URL (default `https://console.redhat.com`; set for non-Red Hat / on-prem endpoints). A custom `api_url` (and a custom `token_url` with service-account auth) must be listed by a cluster administrator in the `koku-metrics-operator-allowed-destinations` ConfigMap in `openshift-config`; destinations already in use before the allowlist existed are grandfathered with a warning
 
 **Status Fields:**
 - Last collection/upload timestamps

@@ -560,6 +560,21 @@ spec:
                 description: ClusterVersion is a field of CostManagementMetricsConfig
                   to represent the cluster version.
                 type: string
+              legacy_destinations:
+                description: |-
+                  LegacyDestinations records the custom api_url and token_url that were already in use
+                  when the operator first evaluated the destination allowlist. They keep working, with a
+                  warning, until a cluster administrator adds them to the allowlist ConfigMap.
+                properties:
+                  api_url:
+                    description: APIURL is the custom api_url in use before the allowlist
+                      was introduced.
+                    type: string
+                  token_url:
+                    description: TokenURL is the custom token_url in use before the
+                      allowlist was introduced.
+                    type: string
+                type: object
               operator_commit:
                 description: OperatorCommit is a field of CostManagementMetricsConfig
                   that shows the commit hash of the operator.

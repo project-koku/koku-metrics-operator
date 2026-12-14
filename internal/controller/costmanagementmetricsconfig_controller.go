@@ -464,6 +464,19 @@ func (r *MetricsConfigReconciler) setAuthentication(ctx context.Context, authCon
 		return err
 	}
 
+	if cr.Status.Authentication.AuthType != metricscfgv1beta1.Token {
+		notice, err := r.checkDestinations(ctx, cr)
+		if err != nil {
+			authConfig.BearerTokenString = ""
+			cr.Status.Authentication.AuthenticationCredentialsFound = &falseDef
+			cr.Status.Authentication.AuthErrorMessage = err.Error()
+			// force a fresh credential validation once the destination is approved
+			previousValidation = nil
+			return err
+		}
+		cr.Status.Authentication.DeprecationNotice = notice
+	}
+
 	if cr.Status.Authentication.AuthType == metricscfgv1beta1.Token {
 		cr.Status.Authentication.ValidBasicAuth = nil
 		cr.Status.Authentication.AuthErrorMessage = ""
@@ -489,7 +502,8 @@ func (r *MetricsConfigReconciler) setAuthentication(ctx context.Context, authCon
 
 	if cr.Status.Authentication.AuthType == metricscfgv1beta1.Basic {
 		// set basic auth deprecation message
-		cr.Status.Authentication.DeprecationNotice = "Basic authentication is deprecated and will be removed after December 31, 2024. Please switch to service-account authentication."
+		basicNotice := "Basic authentication is deprecated and will be removed after December 31, 2024. Please switch to service-account authentication."
+		cr.Status.Authentication.DeprecationNotice = strings.TrimSpace(cr.Status.Authentication.DeprecationNotice + " " + basicNotice)
 
 		// Get user and password from auth secret in namespace
 		err := GetAuthSecret(r, cr, authConfig, reqNamespace)
@@ -854,6 +868,9 @@ func (r *MetricsConfigReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	}
 	cr := crOriginal.DeepCopy()
 	log.Info("reconciling custom resource", "MetricsConfig", cr)
+
+	// remember destinations that predate the allowlist, before the status is overwritten by the spec
+	pinLegacyDestinations(cr)
 
 	// reflect the spec values into status
 	ReflectSpec(r, cr)
