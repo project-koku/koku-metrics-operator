@@ -143,10 +143,14 @@ vet: ## Run go vet against code.
 	go vet ./...
 
 .PHONY: vendor
-vendor: ## Update deps, tidy and vendor modules.
-	go get -u ./...
+vendor: ## Tidy and vendor selected module versions.
 	go mod tidy
 	go mod vendor
+
+.PHONY: update-deps
+update-deps: ## Upgrade dependencies, then tidy and vendor modules.
+	go get -u ./...
+	$(MAKE) vendor
 
 .PHONY: verify-manifests
 verify-manifests: ## Verify manifests are up to date.
@@ -373,6 +377,9 @@ downstream: operator-sdk ## Generate the code changes necessary for the downstre
 	$(YQ) -i '.spec.links[0].url = "https://github.com/project-koku/koku-metrics-operator"' bundle/manifests/costmanagement-metrics-operator.clusterserviceversion.yaml
 
 	$(SEDI) 's/CostManagement Metrics Operator/Cost Management Metrics Operator/g' bundle/manifests/costmanagement-metrics-operator.clusterserviceversion.yaml
+
+	$(OPERATOR_SDK) bundle validate bundle/ --select-optional name=multiarch
+	$(OPERATOR_SDK) bundle validate bundle/ --select-optional suite=operatorframework
 
 	# update bundle.dockerfile
 	cat downstream-assets/bundle.Dockerfile.txt >> bundle.Dockerfile
