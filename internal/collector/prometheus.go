@@ -48,27 +48,18 @@ type PrometheusConnection interface {
 	Query(ctx context.Context, query string, ts time.Time, opts ...promv1.Option) (model.Value, promv1.Warnings, error)
 }
 
-// promQuerier is the subset of promv1.API used by the collector. Kept narrow so
-// tests can stub Query/QueryRange without implementing the full API surface.
-type promQuerier interface {
-	Query(ctx context.Context, query string, ts time.Time, opts ...promv1.Option) (model.Value, promv1.Warnings, promv1.Infos, error)
-	QueryRange(ctx context.Context, query string, r promv1.Range, opts ...promv1.Option) (model.Value, promv1.Warnings, promv1.Infos, error)
+// prometheusAPI adapts the Prometheus client's query results to the collector's
+// existing connection interface. Informational messages do not affect reports.
+type prometheusAPI struct{ promv1.API }
+
+func (p prometheusAPI) Query(ctx context.Context, query string, ts time.Time, opts ...promv1.Option) (model.Value, promv1.Warnings, error) {
+	value, warnings, _, err := p.API.Query(ctx, query, ts, opts...)
+	return value, warnings, err
 }
 
-// promAPIAdapter wraps a promQuerier so Infos returned by newer client_golang
-// versions are dropped while keeping the collector interface stable.
-type promAPIAdapter struct {
-	api promQuerier
-}
-
-func (a promAPIAdapter) Query(ctx context.Context, query string, ts time.Time, opts ...promv1.Option) (model.Value, promv1.Warnings, error) {
-	val, warnings, _, err := a.api.Query(ctx, query, ts, opts...)
-	return val, warnings, err
-}
-
-func (a promAPIAdapter) QueryRange(ctx context.Context, query string, r promv1.Range, opts ...promv1.Option) (model.Value, promv1.Warnings, error) {
-	val, warnings, _, err := a.api.QueryRange(ctx, query, r, opts...)
-	return val, warnings, err
+func (p prometheusAPI) QueryRange(ctx context.Context, query string, r promv1.Range, opts ...promv1.Option) (model.Value, promv1.Warnings, error) {
+	value, warnings, _, err := p.API.QueryRange(ctx, query, r, opts...)
+	return value, warnings, err
 }
 
 // PrometheusConfig provides the configuration options to set up a Prometheus connections from a URL.
@@ -79,8 +70,6 @@ type PrometheusConfig struct {
 	BearerToken config.Secret
 	// CAFile is the ca file
 	CAFile string
-	// SkipTLS skips cert verification
-	SkipTLS bool
 }
 
 func getBearerToken(tokenFile string) (config.Secret, error) {
@@ -144,10 +133,15 @@ func SetPrometheusConfig(ps *metricscfgv1beta1.PrometheusSpec, c *PrometheusColl
 		return fmt.Errorf("service_address must be the OpenShift thanos-querier service (%s or %s); got %q", thanosQuerierSvcHost, thanosQuerierSvcClusterLocalHost, ps.SvcAddress)
 	}
 
+	// The connection carries the operator's service account token, so the server
+	// certificate is always verified; skip_tls_verification is accepted but not honored.
+	if ps.SkipTLSVerification != nil && *ps.SkipTLSVerification {
+		log.Info("prometheus_config.skip_tls_verification is ignored: the thanos-querier certificate is always verified")
+	}
+
 	pCfg := &PrometheusConfig{
 		Address: ps.SvcAddress,
 		CAFile:  filepath.Join(c.serviceaccountPath, certKey),
-		SkipTLS: *ps.SkipTLSVerification,
 	}
 
 	tokenFile := filepath.Join(c.serviceaccountPath, tokenKey)
@@ -167,7 +161,7 @@ func SetPrometheusConnection(c *PrometheusCollector) error {
 	cfg := c.PromCfg
 	promconf := config.HTTPClientConfig{
 		BearerToken: cfg.BearerToken,
-		TLSConfig:   config.TLSConfig{CAFile: cfg.CAFile, InsecureSkipVerify: cfg.SkipTLS},
+		TLSConfig:   config.TLSConfig{CAFile: cfg.CAFile},
 	}
 	roundTripper, err := config.NewRoundTripperFromConfig(promconf, "promconf")
 	if err != nil {
@@ -180,7 +174,7 @@ func SetPrometheusConnection(c *PrometheusCollector) error {
 	if err != nil {
 		return fmt.Errorf("cannot create prometheus client: %v", err)
 	}
-	c.PromConn = promAPIAdapter{api: promv1.NewAPI(client)}
+	c.PromConn = prometheusAPI{promv1.NewAPI(client)}
 
 	return nil
 }
