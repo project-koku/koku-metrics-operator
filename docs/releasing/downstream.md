@@ -111,9 +111,9 @@ The table below is the **usual** choice for CMMO ports. It is **not** guaranteed
 | `internal/` | **ours** | Ported Upstream code |
 | `vendor/` | **theirs** after deps merge, or re-vendor | Prefer merging deps first to shrink conflicts |
 | `renovate.json` | **theirs** | Downstream does not use Renovate |
-| `Makefile` | **ours** | Downstream version bumps |
+| `Makefile` | **theirs** (Downstream), then bump `VERSION` / `PREVIOUS_VERSION` | Upstream `Makefile` lacks Downstream-only pieces: the `vendor` / `update-deps` split and the `operator-sdk bundle validate` steps in the `downstream` target. Taking **ours** drops them silently — diff against `origin/downstream` before pushing (the 4.6.0 port had to restore them after review) |
 | `go.mod` / `go.sum` | **theirs** | Downstream Go / toolchain |
-| `api/v1beta1/` | **theirs** (often) | Skip Upstream-only API churn not needed Downstream |
+| `api/v1beta1/` | **theirs** (often), but **ours** if this release changes the CRD docs or behavior described in "New in" | Skip Upstream-only API churn not needed Downstream. Check `git diff v<previous>..origin/main -- api/v1beta1/` first: taking **theirs** silently drops ported doc/comment changes (e.g. 4.6.0 removed the stale "FOR DEVELOPMENT ONLY" comments) and leaves the CRD out of sync with the ported code |
 | `docs/` | mostly **ours**, then Downstream-only fixes | Keep ported Upstream docs, then restore Downstream CSV wording (FIPS / OLM `latest` link — see checklist below) |
 | CSV `containerImage` / `image` | **theirs** pinned `@sha256:…` | Never leave a floating tag — EC fails |
 | CSV date field | accept both, keep **new** release date | |
@@ -163,6 +163,8 @@ git push --force-with-lease origin downstream-updates-vX.Y.Z
 
 Open a PR against `downstream` of `koku-metrics-operator` with the squashed Upstream → Downstream port, request review, wait for checks to pass, and merge. Done when the PR is merged (example: [#965](https://github.com/project-koku/koku-metrics-operator/pull/965)); continue at A2.
 
+**Merge gate on `downstream`:** branch protection requires a code-owner approval, dismisses approvals on every new push, and requires the approver to be someone other than the last pusher. Any follow-up commit after review means asking for a **re-approval** before merge; also keep the branch up to date (`strict` status checks).
+
 **PaC / CI retest on `downstream`:** the repo default branch is `main`. If Konflux Pipelines-as-Code does not pick up a plain `/retest` on a Downstream PR, comment:
 
 ```text
@@ -175,7 +177,7 @@ Before merge, expect Enterprise Contract / OLM rules that often fail on ports:
 
 | Check | What to do |
 |-------|------------|
-| `olm.required_network_policy_rbac_for_operands` | Ensure RBAC can manage `networking.k8s.io` `networkpolicies` (see Downstream manifests/CSV). |
+| `olm.required_network_policy_rbac_for_operands` | New **major.minor** (e.g. `4.6`) is not in the exception list yet. Open a PR in [`release-engineering/rhtap-ec-policy`](https://github.com/release-engineering/rhtap-ec-policy) adding it to `operator_network_policy_rbac_exceptions` for `costmanagement-metrics-operator` (precedent: [#274](https://github.com/release-engineering/rhtap-ec-policy/pull/274), [#325](https://github.com/release-engineering/rhtap-ec-policy/pull/325)), then `/retest branch:downstream`. Patch releases (`X.Y.Z`) inherit the `X.Y` entry. Do **not** add `networkpolicies` RBAC to the CSV to satisfy it. |
 | Display name | Use **Cost Management** (with a space), not `CostManagement`, in CSV / description text Conforma validates. |
 | `olm.unpinned_references` | CSV `containerImage` / deployment `image` must be `@sha256:…`, not a floating tag. |
 
