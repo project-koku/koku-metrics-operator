@@ -214,6 +214,28 @@ func TestUploadFilesValidatesIngressURLBeforeWaiting(t *testing.T) {
 	}
 }
 
+func TestReflectSpecBoundsUploadTimeout(t *testing.T) {
+	for _, tc := range []struct{ seconds, want int64 }{
+		{0, 30},
+		{1, 1},
+		{600, 600},
+		{1200, 1200},
+		{1201, 1200},
+	} {
+		cr := &metricscfgv1beta1.MetricsConfig{}
+		cr.Spec.Upload.UploadCycle = new(metricscfgv1beta1.DefaultUploadCycle)
+		cr.Spec.Upload.UploadTimeout = new(tc.seconds)
+		ReflectSpec(&MetricsConfigReconciler{}, cr)
+
+		if got := cr.Status.Upload.UploadTimeout; got == nil || *got != tc.want {
+			t.Errorf("expected effective timeout of %d seconds for upload_timeout=%d", tc.want, tc.seconds)
+		}
+		if *cr.Spec.Upload.UploadTimeout != tc.seconds {
+			t.Error("reflecting the timeout changed the spec")
+		}
+	}
+}
+
 func TestReflectSpecCapsRetainedUploadWait(t *testing.T) {
 	retained := int64(3600)
 	cycle := int64(360)
