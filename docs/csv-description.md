@@ -208,6 +208,7 @@ If these assumptions are not met, the operator will not deploy correctly. In the
   * `upload`:
     * `upload_cycle: 360` -> The time in minutes between payload uploads. The default is 360 (6 hours), minimum is 60 (1 hour).
     * `upload_toggle: true` -> Toggle to turn upload on or off -> true means upload, false means do not upload (false == air-gapped mode). The default is `true`.
+    * `upload_timeout: 30` -> Time limit in seconds for sending one report and reading the response. The default is 30 seconds. For on-premises deployments, use 180 for small and medium profiles or 600 for large and xlarge. If overridden, use at least the Koku Service Operator's `spec.auth.envoy.uploadTimeout` in seconds and no more than the OpenShift Route (HAProxy) timeout. Check `status.upload.upload_timeout` for the effective value.
     * `upload_wait` -> The amount of time (in seconds) to pause before uploading a payload. The default is a random number between 0 and 35. This is used to decrease service load, but may be set to `0` if desired.
   * `volume_claim_template` -> see the "Storage configuration prerequisite" section above.
 

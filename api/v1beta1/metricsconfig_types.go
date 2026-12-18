@@ -144,6 +144,14 @@ type UploadSpec struct {
 	// +kubebuilder:default=`/api/ingress/v1/upload`
 	IngressAPIPath string `json:"ingress_path"`
 
+	// UploadTimeout is the time limit in seconds for each report upload, including
+	// sending the archive and reading the response. The default is 30 seconds.
+	// +optional
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=9223372036
+	// +kubebuilder:default=30
+	UploadTimeout *int64 `json:"upload_timeout,omitempty"`
+
 	// UploadWait is a field of CostManagementMetricsConfig to represent the time to wait before sending an upload.
 	// +optional
 	// +kubebuilder:validation:Minimum=0
@@ -333,6 +341,9 @@ type UploadStatus struct {
 	// UploadToggle is a field of CostManagementMetricsConfig to represent if the operator should upload to console.redhat.com.
 	// The default is true
 	UploadToggle *bool `json:"upload,omitempty"`
+
+	// UploadTimeout is the effective time limit in seconds for each report upload.
+	UploadTimeout *int64 `json:"upload_timeout,omitempty"`
 
 	// UploadWait is a field of CostManagementMetricsConfig to represent the time to wait before sending an upload.
 	UploadWait *int64 `json:"upload_wait,omitempty"`

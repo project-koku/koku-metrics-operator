@@ -192,6 +192,10 @@ func ReflectSpec(r *MetricsConfigReconciler, cr *metricscfgv1beta1.MetricsConfig
 
 	StringReflectSpec(r, cr, &cr.Spec.Upload.IngressAPIPath, &cr.Status.Upload.IngressAPIPath, metricscfgv1beta1.DefaultIngressPath)
 	cr.Status.Upload.UploadToggle = cr.Spec.Upload.UploadToggle
+	cr.Status.Upload.UploadTimeout = cr.Spec.Upload.UploadTimeout
+	if cr.Status.Upload.UploadTimeout == nil {
+		cr.Status.Upload.UploadTimeout = new(metricscfgv1beta1.DefaultUploadTimeout)
+	}
 
 	// set the default max file size for packaging
 	cr.Status.Packaging.MaxSize = &cr.Spec.Packaging.MaxSize
@@ -665,6 +669,7 @@ func (r *MetricsConfigReconciler) uploadFiles(authConfig *crhchttp.AuthConfig, c
 	log.Info("files ready for upload: " + strings.Join(uploadFiles, ", "))
 	log.Info(fmt.Sprintf("pausing for %d seconds before uploading", *cr.Status.Upload.UploadWait))
 	time.Sleep(time.Duration(*cr.Status.Upload.UploadWait) * time.Second)
+	timeout := time.Duration(*cr.Status.Upload.UploadTimeout) * time.Second
 	for _, file := range uploadFiles {
 		if !strings.Contains(file, "tar.gz") {
 			continue
@@ -683,7 +688,7 @@ func (r *MetricsConfigReconciler) uploadFiles(authConfig *crhchttp.AuthConfig, c
 			log.Error(err, "failed to set multipart body and headers")
 			return err
 		}
-		uploadStatus, uploadTime, requestID, err := crhchttp.Upload(authConfig, contentType, "POST", ingressURL, body, contentLength, manifestInfo, file)
+		uploadStatus, uploadTime, requestID, err := crhchttp.Upload(authConfig, contentType, "POST", ingressURL, body, contentLength, manifestInfo, file, timeout)
 		cr.Status.Upload.LastUploadStatus = uploadStatus
 		cr.Status.Upload.LastPayloadName = file
 		cr.Status.Upload.LastPayloadFiles = manifestInfo.Files

@@ -24,7 +24,29 @@ spec:
     check_cycle: int # default=1440, time in minutes to wait between source checks.
   upload: # optional
     ingress_path: string # default=/api/ingress/v1/upload/, the path of the Ingress API service
+    upload_timeout: int # default=30, positive whole seconds per report upload
     upload_wait: int # time to wait before uploading
     upload_cycle: int # default=360 , time in minutes between uploads
     upload_toggle: bool # default=true, turn upload on or off -> true means upload, false means do not upload
 ```
+
+## On-premises upload timeout
+
+Set `spec.upload.upload_timeout` on each reporting cluster. Use the Koku Service Operator (KSO) sizing profile of the receiving cluster.
+
+| KSO profile | Recommended `upload_timeout` (seconds) |
+| --- | ---: |
+| small, medium | 180 |
+| large, xlarge | 600 |
+
+If you override the KSO upload route timeout (`spec.auth.envoy.uploadTimeout`), set `upload_timeout` to at least that duration in whole seconds. Keep it at or below the OpenShift Route (HAProxy) timeout. If the Route timeout is too short, raise `haproxy.router.openshift.io/timeout` on the Route first.
+
+For example, use this setting for the large profile with its default Route timeout.
+
+```yaml
+spec:
+  upload:
+    upload_timeout: 600
+```
+
+Check `status.upload.upload_timeout` for the effective value. The timer covers sending one archive and reading the response. If it expires after Koku has staged the archive, the operator retains the file and may upload it again. The setting leaves the pre-upload wait, upload schedule, Prometheus queries, Sources requests and authentication unchanged.

@@ -532,6 +532,14 @@ var _ = Describe("MetricsConfigController - CRD Handling", Ordered, func() {
 				Expect(fetched.Status.Source.SourceName).To(Equal(clusterID))
 				Expect(fetched.Status.Source.SourceError).ToNot(Equal(""))
 				Expect(fetched.Status.Upload.UploadWait).ToNot(BeNil())
+				Expect(fetched.Spec.Upload.UploadTimeout).To(HaveValue(Equal(int64(30))))
+				Expect(fetched.Status.Upload.UploadTimeout).To(HaveValue(Equal(int64(30))))
+			})
+			It("rejects an upload timeout that cannot be a positive duration", func() {
+				for _, seconds := range []int64{-1, 0, 9223372037} {
+					instCopy.Spec.Upload.UploadTimeout = &seconds
+					Expect(k8sClient.Create(ctx, instCopy)).To(MatchError(ContainSubstring("spec.upload.upload_timeout")))
+				}
 			})
 			It("token auth should be rejected against non-Red Hat URL", func() {
 				instCopy.Spec.APIURL = unauthorizedTS.URL
@@ -554,7 +562,8 @@ var _ = Describe("MetricsConfigController - CRD Handling", Ordered, func() {
 				Expect(fetched.Status.Upload.LastUploadStatus).To(BeEmpty())
 			})
 
-			It("upload set to false case", func() {
+			It("reports the configured timeout even when uploads are disabled", func() {
+				instCopy.Spec.Upload.UploadTimeout = new(int64(600))
 				instCopy.Spec.Upload.UploadToggle = &falseValue
 				createObject(ctx, instCopy)
 
@@ -567,6 +576,7 @@ var _ = Describe("MetricsConfigController - CRD Handling", Ordered, func() {
 
 				Expect(fetched.Status.Upload.UploadToggle).To(Equal(&falseValue))
 				Expect(fetched.Status.Upload.UploadWait).To(Equal(&defaultUploadWait))
+				Expect(fetched.Status.Upload.UploadTimeout).To(HaveValue(Equal(int64(600))))
 			})
 			It("reset upload_cycle to 60 if defined less than 60", func() {
 				fiftyNine := int64(59)

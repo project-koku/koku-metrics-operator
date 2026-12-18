@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	metricscfgv1beta1 "github.com/project-koku/koku-metrics-operator/api/v1beta1"
 	"github.com/project-koku/koku-metrics-operator/internal/packaging"
@@ -44,6 +45,9 @@ func TestGetClient(t *testing.T) {
 			client, ok := result.(*http.Client)
 			if !ok {
 				t.Errorf("'%s' expected client to be http.Client type, got %T", tt.name, result)
+			}
+			if client.Timeout != 30*time.Second {
+				t.Errorf("expected a 30s timeout, got %s", client.Timeout)
 			}
 			transport, ok := client.Transport.(*http.Transport)
 			if !ok {
@@ -235,7 +239,7 @@ func TestUpload(t *testing.T) {
 		UUID:      "uuid-1",
 		ClusterID: "cluster-1",
 	}
-	status, _, requestID, err := Upload(auth, contentType, "POST", ts.URL, body, contentLength, info, "test-payload.tar.gz")
+	status, _, requestID, err := Upload(auth, contentType, "POST", ts.URL, body, contentLength, info, "test-payload.tar.gz", 180*time.Second)
 	if err != nil {
 		t.Fatalf("upload failed: %v", err)
 	}
@@ -277,7 +281,7 @@ func TestUploadSetupFailure(t *testing.T) {
 	}
 	// Unparsable URI fails request setup; the streamed body must still be
 	// released instead of leaking the writer goroutine.
-	_, _, _, err = Upload(auth, contentType, "POST", "://bad-uri", body, contentLength, packaging.FileInfoManifest{}, "test-payload.tar.gz")
+	_, _, _, err = Upload(auth, contentType, "POST", "://bad-uri", body, contentLength, packaging.FileInfoManifest{}, "test-payload.tar.gz", 30*time.Second)
 	if err == nil || !strings.Contains(err.Error(), "could not setup the request") {
 		t.Errorf("expected setup error, got: %v", err)
 	}
