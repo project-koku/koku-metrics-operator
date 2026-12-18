@@ -220,6 +220,15 @@ spec:
                     format: int64
                     minimum: 0
                     type: integer
+                  upload_timeout:
+                    default: 30
+                    description: |-
+                      UploadTimeout is the time limit in seconds for each report upload, including
+                      sending the archive and reading the response. The default is 30 seconds.
+                    format: int64
+                    maximum: 9223372036
+                    minimum: 1
+                    type: integer
                   upload_toggle:
                     default: true
                     description: |-
@@ -1037,6 +1046,11 @@ spec:
                     description: |-
                       UploadCycle is a field of CostManagementMetricsConfig to represent the number of minutes between each upload schedule.
                       The default is 360 min (6 hours).
+                    format: int64
+                    type: integer
+                  upload_timeout:
+                    description: UploadTimeout is the effective time limit in seconds
+                      for each report upload.
                     format: int64
                     type: integer
                   upload_wait:

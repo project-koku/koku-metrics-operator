@@ -148,6 +148,10 @@ func SetupRequest(authConfig *AuthConfig, contentType, method, uri string, body 
 
 // GetClient Return client with certificate handling based on configuration
 func GetClient(validateCert bool) HTTPClient {
+	return newClient(validateCert, 30*time.Second)
+}
+
+func newClient(validateCert bool, timeout time.Duration) *http.Client {
 	log := log.WithName("GetClient")
 
 	// copy of http.DefaultTransport
@@ -158,7 +162,7 @@ func GetClient(validateCert bool) HTTPClient {
 		transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
 	}
 
-	return &http.Client{Timeout: 30 * time.Second, Transport: transport, CheckRedirect: checkRedirect}
+	return &http.Client{Timeout: timeout, Transport: transport, CheckRedirect: checkRedirect}
 }
 
 // checkRedirect only follows redirects that stay on the scheme and host of the
@@ -207,7 +211,7 @@ func ProcessResponse(resp *http.Response) ([]byte, error) {
 }
 
 // Upload Send data to console.redhat.com
-func Upload(authConfig *AuthConfig, contentType, method, uri string, body io.Reader, contentLength int64, fileInfo packaging.FileInfoManifest, file string) (string, metav1.Time, string, error) {
+func Upload(authConfig *AuthConfig, contentType, method, uri string, body io.Reader, contentLength int64, fileInfo packaging.FileInfoManifest, file string, timeout time.Duration) (string, metav1.Time, string, error) {
 	log := log.WithName("Upload")
 	currentTime := metav1.Now()
 	req, err := SetupRequest(authConfig, contentType, method, uri, body)
@@ -220,7 +224,7 @@ func Upload(authConfig *AuthConfig, contentType, method, uri string, body io.Rea
 	// upload used; the body itself still streams from disk via io.Pipe.
 	req.ContentLength = contentLength
 
-	client := GetClient(authConfig.ValidateCert)
+	client := newClient(authConfig.ValidateCert, timeout)
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", currentTime, "", fmt.Errorf("could not send the request: %v", err)

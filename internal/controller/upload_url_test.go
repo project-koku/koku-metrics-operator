@@ -9,6 +9,7 @@ import (
 	"archive/tar"
 	"compress/gzip"
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -98,6 +99,7 @@ func TestUploadFilesValidatesIngressURL(t *testing.T) {
 			cr.Status.APIURL = api.URL
 			cr.Status.Upload.IngressAPIPath = tt.ingressPath(strings.TrimPrefix(other.URL, "https://"))
 			cr.Status.Upload.UploadWait = &zero
+			cr.Status.Upload.UploadTimeout = new(metricscfgv1beta1.DefaultUploadTimeout)
 
 			authConfig := &crhchttp.AuthConfig{
 				Authentication:    metricscfgv1beta1.Token,
@@ -141,6 +143,48 @@ func TestUploadFilesValidatesIngressURL(t *testing.T) {
 				t.Fatalf("goroutines leaked by the refused upload: before=%d after=%d", goroutinesBefore, n)
 			}
 		})
+	}
+}
+
+func TestUploadFilesTimeout(t *testing.T) {
+	api := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		_, _ = io.Copy(io.Discard, req.Body)
+		select {
+		case <-req.Context().Done():
+		case <-time.After(5 * time.Second):
+			w.WriteHeader(http.StatusAccepted)
+		}
+	}))
+	defer api.Close()
+
+	dirCfg := &dirconfig.DirectoryConfig{}
+	dirCfg.Upload.Path = t.TempDir()
+	const file = "payload.tar.gz"
+	path := filepath.Join(dirCfg.Upload.Path, file)
+	writeTestPayload(t, path)
+
+	cr := &metricscfgv1beta1.MetricsConfig{}
+	cr.Spec.APIURL = api.URL
+	cr.Spec.Upload.UploadCycle = new(metricscfgv1beta1.DefaultUploadCycle)
+	cr.Spec.Upload.UploadWait = new(int64)
+	cr.Spec.Upload.UploadTimeout = new(int64(1))
+	r := &MetricsConfigReconciler{}
+	ReflectSpec(r, cr)
+	auth := &crhchttp.AuthConfig{Authentication: metricscfgv1beta1.ServiceAccount}
+	if err := r.uploadFiles(auth, cr, dirCfg, &packaging.FilePackager{DirCfg: dirCfg}, []string{file}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(cr.Status.Upload.UploadError, "deadline exceeded") {
+		t.Fatalf("expected upload timeout, got %+v", cr.Status.Upload)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("timed-out upload must keep the archive for retry: %v", err)
+	}
+
+	cr.Spec.Upload.UploadTimeout = nil
+	ReflectSpec(r, cr)
+	if timeout := cr.Status.Upload.UploadTimeout; timeout == nil || *timeout != 30 {
+		t.Fatal("removing the timeout must restore the 30 second default")
 	}
 }
 

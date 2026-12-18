@@ -27,6 +27,9 @@ const (
 	// DefaultUploadToggle The default upload toggle
 	DefaultUploadToggle bool = UploadOn
 
+	// DefaultUploadTimeout is the per-report HTTP timeout in seconds.
+	DefaultUploadTimeout int64 = 30
+
 	// DefaultUploadCycle The default upload cycle
 	DefaultUploadCycle int64 = UploadSchedule
 
