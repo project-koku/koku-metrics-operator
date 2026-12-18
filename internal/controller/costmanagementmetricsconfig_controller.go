@@ -192,10 +192,12 @@ func ReflectSpec(r *MetricsConfigReconciler, cr *metricscfgv1beta1.MetricsConfig
 
 	StringReflectSpec(r, cr, &cr.Spec.Upload.IngressAPIPath, &cr.Status.Upload.IngressAPIPath, metricscfgv1beta1.DefaultIngressPath)
 	cr.Status.Upload.UploadToggle = cr.Spec.Upload.UploadToggle
-	cr.Status.Upload.UploadTimeout = cr.Spec.Upload.UploadTimeout
-	if cr.Status.Upload.UploadTimeout == nil {
-		cr.Status.Upload.UploadTimeout = new(metricscfgv1beta1.DefaultUploadTimeout)
+	// Bound the HTTP timeout even when the installed CRD allows larger values.
+	timeout := metricscfgv1beta1.DefaultUploadTimeout
+	if seconds := cr.Spec.Upload.UploadTimeout; seconds != nil && *seconds > 0 {
+		timeout = min(*seconds, metricscfgv1beta1.MaxUploadTimeout)
 	}
+	cr.Status.Upload.UploadTimeout = &timeout
 
 	// set the default max file size for packaging
 	cr.Status.Packaging.MaxSize = &cr.Spec.Packaging.MaxSize

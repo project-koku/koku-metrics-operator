@@ -30,6 +30,9 @@ const (
 	// DefaultUploadTimeout is the per-report HTTP timeout in seconds.
 	DefaultUploadTimeout int64 = 30
 
+	// MaxUploadTimeout bounds a stalled request to twice the largest KSO profile timeout.
+	MaxUploadTimeout int64 = 1200
+
 	// DefaultUploadCycle The default upload cycle
 	DefaultUploadCycle int64 = UploadSchedule
 

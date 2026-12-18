@@ -24,7 +24,7 @@ spec:
     check_cycle: int # default=1440, time in minutes to wait between source checks.
   upload: # optional
     ingress_path: string # default=/api/ingress/v1/upload/, the path of the Ingress API service
-    upload_timeout: int # default=30, positive whole seconds per report upload
+    upload_timeout: int # default=30, 1 to 1200 whole seconds per report upload
     upload_wait: int # time to wait before uploading
     upload_cycle: int # default=360 , time in minutes between uploads
     upload_toggle: bool # default=true, turn upload on or off -> true means upload, false means do not upload
@@ -39,9 +39,18 @@ Set `spec.upload.upload_timeout` on each reporting cluster. Use the Koku Service
 | small, medium | 180 |
 | large, xlarge | 600 |
 
-If you override the KSO upload route timeout (`spec.auth.envoy.uploadTimeout`), set `upload_timeout` to at least that duration in whole seconds. Keep it at or below the OpenShift Route (HAProxy) timeout. If the Route timeout is too short, raise `haproxy.router.openshift.io/timeout` on the Route first.
+If you override the KSO upload route timeout, set `upload_timeout` to at least that duration, rounded up to whole seconds. Check the installed KSO schema for the field name (`spec.auth.envoy.uploadTimeout` or `spec.auth.envoy.ingressTimeout`). CMMO accepts 1 to 1200 seconds per report. Keep the KSO upload route timeout within that limit and the OpenShift Route (HAProxy) timeout at least as long as the CMMO timeout.
 
-For example, use this setting for the large profile with its default Route timeout.
+To raise the HAProxy timeout, set `spec.gatewayRoute.annotations["haproxy.router.openshift.io/timeout"]` on the receiving cluster's `CostManagementServiceConfig`. KSO can overwrite direct changes to the generated Route during reconciliation. For example, if the KSO upload route timeout is `900s`, add the following annotation to the existing `CostManagementServiceConfig` and set `upload_timeout: 900` on reporting clusters.
+
+```yaml
+spec:
+  gatewayRoute:
+    annotations:
+      haproxy.router.openshift.io/timeout: "900s"
+```
+
+For a large profile with the default Route timeout, use the following setting in `CostManagementMetricsConfig`.
 
 ```yaml
 spec:

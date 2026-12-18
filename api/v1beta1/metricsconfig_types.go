@@ -146,9 +146,10 @@ type UploadSpec struct {
 
 	// UploadTimeout is the time limit in seconds for each report upload, including
 	// sending the archive and reading the response. The default is 30 seconds.
+	// The maximum is 1200 seconds (20 minutes).
 	// +optional
 	// +kubebuilder:validation:Minimum=1
-	// +kubebuilder:validation:Maximum=9223372036
+	// +kubebuilder:validation:Maximum=1200
 	// +kubebuilder:default=30
 	UploadTimeout *int64 `json:"upload_timeout,omitempty"`
 

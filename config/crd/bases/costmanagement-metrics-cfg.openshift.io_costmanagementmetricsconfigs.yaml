@@ -225,8 +225,9 @@ spec:
                     description: |-
                       UploadTimeout is the time limit in seconds for each report upload, including
                       sending the archive and reading the response. The default is 30 seconds.
+                      The maximum is 1200 seconds (20 minutes).
                     format: int64
-                    maximum: 9223372036
+                    maximum: 1200
                     minimum: 1
                     type: integer
                   upload_toggle:

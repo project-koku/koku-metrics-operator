@@ -535,8 +535,8 @@ var _ = Describe("MetricsConfigController - CRD Handling", Ordered, func() {
 				Expect(fetched.Spec.Upload.UploadTimeout).To(HaveValue(Equal(int64(30))))
 				Expect(fetched.Status.Upload.UploadTimeout).To(HaveValue(Equal(int64(30))))
 			})
-			It("rejects an upload timeout that cannot be a positive duration", func() {
-				for _, seconds := range []int64{-1, 0, 9223372037} {
+			It("rejects upload timeouts outside the supported range", func() {
+				for _, seconds := range []int64{-1, 0, metricscfgv1beta1.MaxUploadTimeout + 1} {
 					instCopy.Spec.Upload.UploadTimeout = &seconds
 					Expect(k8sClient.Create(ctx, instCopy)).To(MatchError(ContainSubstring("spec.upload.upload_timeout")))
 				}
@@ -563,7 +563,7 @@ var _ = Describe("MetricsConfigController - CRD Handling", Ordered, func() {
 			})
 
 			It("reports the configured timeout even when uploads are disabled", func() {
-				instCopy.Spec.Upload.UploadTimeout = new(int64(600))
+				instCopy.Spec.Upload.UploadTimeout = new(metricscfgv1beta1.MaxUploadTimeout)
 				instCopy.Spec.Upload.UploadToggle = &falseValue
 				createObject(ctx, instCopy)
 
@@ -576,7 +576,7 @@ var _ = Describe("MetricsConfigController - CRD Handling", Ordered, func() {
 
 				Expect(fetched.Status.Upload.UploadToggle).To(Equal(&falseValue))
 				Expect(fetched.Status.Upload.UploadWait).To(Equal(&defaultUploadWait))
-				Expect(fetched.Status.Upload.UploadTimeout).To(HaveValue(Equal(int64(600))))
+				Expect(fetched.Status.Upload.UploadTimeout).To(HaveValue(Equal(metricscfgv1beta1.MaxUploadTimeout)))
 			})
 			It("reset upload_cycle to 60 if defined less than 60", func() {
 				fiftyNine := int64(59)
