@@ -331,15 +331,15 @@ spec:
                         properties:
                           apiGroup:
                             description: |-
-                              APIGroup is the group for the resource being referenced.
+                              apiGroup is the group for the resource being referenced.
                               If APIGroup is not specified, the specified Kind must be in the core API group.
                               For any other third-party types, APIGroup is required.
                             type: string
                           kind:
-                            description: Kind is the type of resource being referenced
+                            description: kind is the type of resource being referenced
                             type: string
                           name:
-                            description: Name is the name of resource being referenced
+                            description: name is the name of resource being referenced
                             type: string
                         required:
                         - kind
@@ -373,19 +373,19 @@ spec:
                         properties:
                           apiGroup:
                             description: |-
-                              APIGroup is the group for the resource being referenced.
+                              apiGroup is the group for the resource being referenced.
                               If APIGroup is not specified, the specified Kind must be in the core API group.
                               For any other third-party types, APIGroup is required.
                             type: string
                           kind:
-                            description: Kind is the type of resource being referenced
+                            description: kind is the type of resource being referenced
                             type: string
                           name:
-                            description: Name is the name of resource being referenced
+                            description: name is the name of resource being referenced
                             type: string
                           namespace:
                             description: |-
-                              Namespace is the namespace of resource being referenced
+                              namespace is the namespace of resource being referenced
                               Note that when a namespace is specified, a gateway.networking.k8s.io/ReferenceGrant object is required in the referent namespace to allow that namespace's owner to accept the reference. See the ReferenceGrant documentation for details.
                               (Alpha) This field requires the CrossNamespaceVolumeDataSource feature gate to be enabled.
                             type: string
@@ -409,7 +409,7 @@ spec:
                               pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                               x-kubernetes-int-or-string: true
                             description: |-
-                              Limits describes the maximum amount of compute resources allowed.
+                              limits describes the maximum amount of compute resources allowed.
                               More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
                             type: object
                           requests:
@@ -420,7 +420,7 @@ spec:
                               pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                               x-kubernetes-int-or-string: true
                             description: |-
-                              Requests describes the minimum amount of compute resources required.
+                              requests describes the minimum amount of compute resources required.
                               If Requests is omitted for a container, it defaults to Limits if that is explicitly specified,
                               otherwise to an implementation-defined value. Requests cannot exceed Limits.
                               More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
@@ -688,15 +688,15 @@ spec:
                         properties:
                           apiGroup:
                             description: |-
-                              APIGroup is the group for the resource being referenced.
+                              apiGroup is the group for the resource being referenced.
                               If APIGroup is not specified, the specified Kind must be in the core API group.
                               For any other third-party types, APIGroup is required.
                             type: string
                           kind:
-                            description: Kind is the type of resource being referenced
+                            description: kind is the type of resource being referenced
                             type: string
                           name:
-                            description: Name is the name of resource being referenced
+                            description: name is the name of resource being referenced
                             type: string
                         required:
                         - kind
@@ -730,19 +730,19 @@ spec:
                         properties:
                           apiGroup:
                             description: |-
-                              APIGroup is the group for the resource being referenced.
+                              apiGroup is the group for the resource being referenced.
                               If APIGroup is not specified, the specified Kind must be in the core API group.
                               For any other third-party types, APIGroup is required.
                             type: string
                           kind:
-                            description: Kind is the type of resource being referenced
+                            description: kind is the type of resource being referenced
                             type: string
                           name:
-                            description: Name is the name of resource being referenced
+                            description: name is the name of resource being referenced
                             type: string
                           namespace:
                             description: |-
-                              Namespace is the namespace of resource being referenced
+                              namespace is the namespace of resource being referenced
                               Note that when a namespace is specified, a gateway.networking.k8s.io/ReferenceGrant object is required in the referent namespace to allow that namespace's owner to accept the reference. See the ReferenceGrant documentation for details.
                               (Alpha) This field requires the CrossNamespaceVolumeDataSource feature gate to be enabled.
                             type: string
@@ -766,7 +766,7 @@ spec:
                               pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                               x-kubernetes-int-or-string: true
                             description: |-
-                              Limits describes the maximum amount of compute resources allowed.
+                              limits describes the maximum amount of compute resources allowed.
                               More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
                             type: object
                           requests:
@@ -777,7 +777,7 @@ spec:
                               pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                               x-kubernetes-int-or-string: true
                             description: |-
-                              Requests describes the minimum amount of compute resources required.
+                              requests describes the minimum amount of compute resources required.
                               If Requests is omitted for a container, it defaults to Limits if that is explicitly specified,
                               otherwise to an implementation-defined value. Requests cannot exceed Limits.
                               More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
