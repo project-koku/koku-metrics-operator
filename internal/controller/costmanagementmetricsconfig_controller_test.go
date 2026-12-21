@@ -532,8 +532,8 @@ var _ = Describe("MetricsConfigController - CRD Handling", Ordered, func() {
 				Expect(fetched.Status.Source.SourceName).To(Equal(clusterID))
 				Expect(fetched.Status.Source.SourceError).ToNot(Equal(""))
 				Expect(fetched.Status.Upload.UploadWait).ToNot(BeNil())
-				Expect(fetched.Spec.Upload.UploadTimeout).To(HaveValue(Equal(int64(30))))
-				Expect(fetched.Status.Upload.UploadTimeout).To(HaveValue(Equal(int64(30))))
+				Expect(fetched.Spec.Upload.UploadTimeout).To(HaveValue(Equal(metricscfgv1beta1.DefaultUploadTimeout)))
+				Expect(fetched.Status.Upload.UploadTimeout).To(HaveValue(Equal(metricscfgv1beta1.DefaultUploadTimeout)))
 			})
 			It("rejects upload timeouts outside the supported range", func() {
 				for _, seconds := range []int64{-1, 0, metricscfgv1beta1.MaxUploadTimeout + 1} {
@@ -577,6 +577,22 @@ var _ = Describe("MetricsConfigController - CRD Handling", Ordered, func() {
 				Expect(fetched.Status.Upload.UploadToggle).To(Equal(&falseValue))
 				Expect(fetched.Status.Upload.UploadWait).To(Equal(&defaultUploadWait))
 				Expect(fetched.Status.Upload.UploadTimeout).To(HaveValue(Equal(metricscfgv1beta1.MaxUploadTimeout)))
+			})
+			It("honors a 600s upload_timeout override", func() {
+				sixHundred := int64(600)
+				instCopy.Spec.Upload.UploadTimeout = &sixHundred
+				instCopy.Spec.Upload.UploadToggle = &falseValue
+				createObject(ctx, instCopy)
+
+				fetched := &metricscfgv1beta1.MetricsConfig{}
+
+				Eventually(func() bool {
+					_ = k8sClient.Get(ctx, types.NamespacedName{Name: instCopy.Name, Namespace: namespace}, fetched)
+					return fetched.Status.ClusterID != ""
+				}, timeout, interval).Should(BeTrue())
+
+				Expect(fetched.Spec.Upload.UploadTimeout).To(HaveValue(Equal(int64(600))))
+				Expect(fetched.Status.Upload.UploadTimeout).To(HaveValue(Equal(int64(600))))
 			})
 			It("reset upload_cycle to 60 if defined less than 60", func() {
 				fiftyNine := int64(59)
