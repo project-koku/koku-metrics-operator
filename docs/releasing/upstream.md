@@ -192,7 +192,7 @@ Enables File-Based Catalog auto-release. Background: [FBC auto-release docs](htt
 ```yaml
 ---
 catalog_templates:
-  - template_name: basic.yaml
+  - template_name: template.yaml
     channels: [beta, alpha]
     replaces: koku-metrics-operator.v<PREVIOUS_VERSION>
 ```
@@ -214,7 +214,7 @@ git push origin koku-metrics-operator-v$VERSION
 ### After your PR merges
 
 1. An **automatic** follow-up PR updates FBCs for supported OCP versions (pattern like [#6825](https://github.com/redhat-openshift-ecosystem/community-operators-prod/pull/6825)). That bot PR also needs review/merge (you usually do not author it).
-2. When that FBC PR merges, the new version appears on community OperatorHub.
+2. When that FBC PR merges, the new version appears in the **community catalog of the OpenShift in-cluster OperatorHub** (OCP 4.12+: *Operators → OperatorHub → Source: Community*). `community-operators-prod` does **not** feed operatorhub.io.
 3. **Announce on Slack** in `#forum-cost-mgmt` that Upstream `koku-metrics-operator` `X.Y.Z` is available (link the GitHub Release / OperatorHub). Do this even when a Downstream release will follow — the community and Cost team still need the heads-up.
 
 ### Phase 5 output
