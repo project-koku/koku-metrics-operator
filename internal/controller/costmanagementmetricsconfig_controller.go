@@ -654,9 +654,12 @@ func packageFiles(p *packaging.FilePackager, cr *metricscfgv1beta1.MetricsConfig
 
 // uploadCooldownDuration is how long to wait after an unsuccessful POST.
 // A 409 Retry-After, when present and valid, is preferred; otherwise 5 minutes.
+// Only a recorded HTTP 409 can override the default; other error bodies cannot.
 func uploadCooldownDuration(cr *metricscfgv1beta1.MetricsConfig) time.Duration {
-	if d := crhchttp.ConflictRetryAfter(cr.Status.Upload.UploadError); d > 0 {
-		return d
+	if strings.Contains(cr.Status.Upload.LastUploadStatus, "409") {
+		if d := crhchttp.ConflictRetryAfter(cr.Status.Upload.UploadError); d > 0 {
+			return d
+		}
 	}
 	return uploadRetryCooldown
 }
@@ -671,8 +674,10 @@ func uploadInCooldown(cr *metricscfgv1beta1.MetricsConfig) bool {
 		return false
 	}
 	lastSuccess := cr.Status.Upload.LastSuccessfulUploadTime
-	// A successful 202 stamps both times with the same value, so Before is false.
-	if !lastSuccess.IsZero() && !lastSuccess.Before(&lastAttempt) {
+	// A successful 202 stamps both times with the same value. metav1.Time is
+	// second-precision, so a later failure in the same second can look equal;
+	// UploadError distinguishes that from a real 202.
+	if cr.Status.Upload.UploadError == "" && !lastSuccess.IsZero() && !lastSuccess.Before(&lastAttempt) {
 		return false
 	}
 	elapsed := now().Sub(lastAttempt.UTC())

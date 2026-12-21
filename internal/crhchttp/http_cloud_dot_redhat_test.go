@@ -7,8 +7,10 @@ package crhchttp
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -319,6 +321,9 @@ func TestParseRetryAfterHeader(t *testing.T) {
 		{name: "http-date future", h: now.Add(45 * time.Second).Format(http.TimeFormat), want: 45 * time.Second},
 		{name: "http-date past uses default cooldown", h: now.Add(-time.Minute).Format(http.TimeFormat), want: 0},
 		{name: "garbage uses default cooldown", h: "soon", want: 0},
+		{name: "overflow seconds saturate", h: "9223372037", want: time.Duration(maxRetryAfterSeconds) * time.Second},
+		{name: "wrapped-overflow seconds saturate", h: "18446744074", want: time.Duration(maxRetryAfterSeconds) * time.Second},
+		{name: "distant http-date saturates", h: now.AddDate(300, 0, 0).Format(http.TimeFormat), want: time.Duration(maxRetryAfterSeconds) * time.Second},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -335,6 +340,12 @@ func TestConflictRetryAfter(t *testing.T) {
 	}
 	if d := ConflictRetryAfter("upload conflict: assembly still in progress (HTTP 409); retry-after=30s"); d != 30*time.Second {
 		t.Fatalf("retry-after=30s must yield 30s, got %s", d)
+	}
+	if d := ConflictRetryAfter("retry-after="); d != 0 {
+		t.Fatalf("empty retry-after value must yield 0, got %s", d)
+	}
+	if d := ConflictRetryAfter("retry-after=18446744074s"); d != time.Duration(maxRetryAfterSeconds)*time.Second {
+		t.Fatalf("overflow retry-after must saturate, got %s", d)
 	}
 }
 
@@ -375,6 +386,61 @@ func TestUploadConflict409(t *testing.T) {
 	}
 }
 
+func TestUploadConflict409WithoutRetryAfter(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusConflict)
+	}))
+	defer ts.Close()
+
+	payload := filepath.Join(t.TempDir(), "test-payload.tar.gz")
+	if err := os.WriteFile(payload, []byte("fake tar.gz payload"), 0644); err != nil {
+		t.Fatalf("failed to write fixture: %v", err)
+	}
+	auth := &AuthConfig{Authentication: metricscfgv1beta1.Token, ValidateCert: true}
+	body, contentType, contentLength, err := GetMultiPartBodyAndHeaders(payload)
+	if err != nil {
+		t.Fatalf("failed to build multipart body: %v", err)
+	}
+	_, _, _, err = Upload(auth, contentType, "POST", ts.URL, body, contentLength, packaging.FileInfoManifest{}, "test-payload.tar.gz", time.Second)
+	var conflict *UploadConflictError
+	if err == nil || !errors.As(err, &conflict) {
+		t.Fatalf("expected UploadConflictError, got: %v", err)
+	}
+	if conflict.RetryAfter != 0 {
+		t.Fatalf("missing Retry-After must be 0, got %s", conflict.RetryAfter)
+	}
+	if strings.Contains(err.Error(), "retry-after=") {
+		t.Fatalf("error without Retry-After must not encode a wait, got %v", err)
+	}
+}
+
+func TestUploadNon202(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer ts.Close()
+
+	payload := filepath.Join(t.TempDir(), "test-payload.tar.gz")
+	if err := os.WriteFile(payload, []byte("fake tar.gz payload"), 0644); err != nil {
+		t.Fatalf("failed to write fixture: %v", err)
+	}
+	auth := &AuthConfig{Authentication: metricscfgv1beta1.Token, ValidateCert: true}
+	body, contentType, contentLength, err := GetMultiPartBodyAndHeaders(payload)
+	if err != nil {
+		t.Fatalf("failed to build multipart body: %v", err)
+	}
+	status, _, _, err := Upload(auth, contentType, "POST", ts.URL, body, contentLength, packaging.FileInfoManifest{}, "test-payload.tar.gz", time.Second)
+	if err == nil || !strings.Contains(err.Error(), "unexpected upload status") {
+		t.Fatalf("expected unexpected status error, got: %v", err)
+	}
+	if !strings.Contains(status, "200") {
+		t.Fatalf("status = %q, want 200", status)
+	}
+}
+
 func TestUploadHeaderTimeout(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
@@ -395,6 +461,241 @@ func TestUploadHeaderTimeout(t *testing.T) {
 	_, _, _, err = Upload(auth, contentType, "POST", ts.URL, body, contentLength, packaging.FileInfoManifest{}, "test-payload.tar.gz", time.Second)
 	if err == nil || !strings.Contains(err.Error(), "timeout awaiting response headers") {
 		t.Fatalf("expected header wait timeout, got: %v", err)
+	}
+}
+
+type stubConn struct {
+	net.Conn
+	writeFn   func([]byte) (int, error)
+	setDL     func(time.Time) error
+	deadlineN int
+}
+
+func (s *stubConn) Write(p []byte) (int, error) {
+	if s.writeFn != nil {
+		return s.writeFn(p)
+	}
+	return len(p), nil
+}
+
+func (s *stubConn) SetWriteDeadline(t time.Time) error {
+	s.deadlineN++
+	if s.setDL != nil {
+		return s.setDL(t)
+	}
+	return nil
+}
+
+func TestStallConnWrite(t *testing.T) {
+	t.Run("write delay hook", func(t *testing.T) {
+		t.Cleanup(SetUploadWriteDelayForTest(time.Millisecond))
+		c := &stallConn{Conn: &stubConn{}, stall: time.Second}
+		if _, err := c.Write([]byte("hello")); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("deadline exceeded", func(t *testing.T) {
+		c := &stallConn{Conn: &stubConn{writeFn: func([]byte) (int, error) {
+			return 0, os.ErrDeadlineExceeded
+		}}, stall: time.Second}
+		_, err := c.Write([]byte("x"))
+		if err == nil || !strings.Contains(err.Error(), "upload stalled") {
+			t.Fatalf("expected stall error, got %v", err)
+		}
+		if !isTimeoutErr(os.ErrDeadlineExceeded) {
+			t.Fatal("os.ErrDeadlineExceeded must be a timeout")
+		}
+	})
+	t.Run("other write error", func(t *testing.T) {
+		c := &stallConn{Conn: &stubConn{writeFn: func([]byte) (int, error) {
+			return 0, errors.New("write boom")
+		}}, stall: time.Second}
+		_, err := c.Write([]byte("x"))
+		if err == nil || !strings.Contains(err.Error(), "write boom") {
+			t.Fatalf("expected write boom, got %v", err)
+		}
+	})
+	t.Run("set deadline error", func(t *testing.T) {
+		c := &stallConn{Conn: &stubConn{setDL: func(time.Time) error {
+			return errors.New("deadline boom")
+		}}, stall: time.Second}
+		_, err := c.Write([]byte("x"))
+		if err == nil || !strings.Contains(err.Error(), "deadline boom") {
+			t.Fatalf("expected deadline boom, got %v", err)
+		}
+	})
+	t.Run("clear deadline error", func(t *testing.T) {
+		stub := &stubConn{setDL: func(time.Time) error {
+			return errors.New("clear boom")
+		}}
+		// First SetWriteDeadline is the stall deadline; fail only the clear.
+		n := 0
+		stub.setDL = func(time.Time) error {
+			n++
+			if n == 2 {
+				return errors.New("clear boom")
+			}
+			return nil
+		}
+		c := &stallConn{Conn: stub, stall: time.Second}
+		_, err := c.Write([]byte("x"))
+		if err == nil || !strings.Contains(err.Error(), "clear boom") {
+			t.Fatalf("expected clear boom, got %v", err)
+		}
+	})
+	t.Run("net timeout error", func(t *testing.T) {
+		timeout := &net.DNSError{Err: "i/o timeout", IsTimeout: true}
+		if !isTimeoutErr(timeout) {
+			t.Fatal("net.Error timeout must be detected")
+		}
+	})
+}
+
+func TestWrapStallConn(t *testing.T) {
+	left, right := net.Pipe()
+	t.Cleanup(func() { left.Close(); right.Close() })
+	if got := wrapStallConn(left, 0); got != left {
+		t.Fatal("stall <= 0 must return the original conn")
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		_, _ = io.Copy(io.Discard, c)
+	}()
+	c, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	t.Cleanup(SetUploadWriteBufferForTest(4096))
+	wrapped := wrapStallConn(c, time.Second)
+	if _, ok := wrapped.(*stallConn); !ok {
+		t.Fatalf("expected *stallConn, got %T", wrapped)
+	}
+}
+
+func TestApplyStallDial(t *testing.T) {
+	t.Run("nil DialContext and dial error", func(t *testing.T) {
+		tr := &http.Transport{}
+		applyStallDial(tr, time.Second)
+		_, err := tr.DialContext(context.Background(), "tcp", "127.0.0.1:1")
+		if err == nil {
+			t.Fatal("expected dial error to closed port")
+		}
+	})
+	t.Run("DialTLSContext error", func(t *testing.T) {
+		tr := &http.Transport{
+			DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				return nil, errors.New("tls boom")
+			},
+		}
+		applyStallDial(tr, time.Second)
+		_, err := tr.DialTLSContext(context.Background(), "tcp", "example.com:443")
+		if err == nil || !strings.Contains(err.Error(), "tls boom") {
+			t.Fatalf("expected tls boom, got %v", err)
+		}
+	})
+	t.Run("DialTLSContext wraps conn", func(t *testing.T) {
+		left, right := net.Pipe()
+		t.Cleanup(func() { left.Close(); right.Close() })
+		tr := &http.Transport{
+			DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				return left, nil
+			},
+		}
+		applyStallDial(tr, time.Second)
+		c, err := tr.DialTLSContext(context.Background(), "tcp", "example.com:443")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := c.(*stallConn); !ok {
+			t.Fatalf("expected *stallConn, got %T", c)
+		}
+	})
+}
+
+func TestUploadHelpers(t *testing.T) {
+	if kind := uploadFailureKind(nil); kind != "" {
+		t.Fatalf("nil err kind = %q", kind)
+	}
+	if kind := uploadFailureKind(errors.New("upload stalled: x")); kind != "stall" {
+		t.Fatalf("stall kind = %q", kind)
+	}
+	if kind := uploadFailureKind(context.DeadlineExceeded); kind != "absolute_cap" {
+		t.Fatalf("cap kind = %q", kind)
+	}
+	if kind := uploadFailureKind(errors.New("nope")); kind != "request_error" {
+		t.Fatalf("request kind = %q", kind)
+	}
+	if wrapUploadRequestError(nil) != nil {
+		t.Fatal("nil wrap must stay nil")
+	}
+	if err := wrapUploadRequestError(errors.New("upload stalled: x")); !strings.Contains(err.Error(), "could not send the request") {
+		t.Fatalf("stall wrap = %v", err)
+	}
+	if err := wrapUploadRequestError(context.DeadlineExceeded); !strings.Contains(err.Error(), "absolute cap") {
+		t.Fatalf("cap wrap = %v", err)
+	}
+	if err := wrapUploadRequestError(errors.New("nope")); !strings.Contains(err.Error(), "could not send the request") {
+		t.Fatalf("default wrap = %v", err)
+	}
+	if msg := (*UploadConflictError)(nil).Error(); !strings.Contains(msg, "HTTP 409") {
+		t.Fatalf("nil conflict error = %q", msg)
+	}
+	if retryAfterSeconds(0) != 0 {
+		t.Fatal("zero duration must be 0 seconds")
+	}
+	if retryAfterSeconds(500*time.Millisecond) != 1 {
+		t.Fatal("sub-second wait must round up to 1s")
+	}
+	if retryAfterSeconds(time.Duration(^uint64(0)>>1)) != maxRetryAfterSeconds {
+		t.Fatal("max duration must saturate retry-after seconds")
+	}
+	if d := ConflictRetryAfter("retry-after=999999999999999999999s"); d != 0 {
+		t.Fatalf("unparseable retry-after must yield 0, got %s", d)
+	}
+	if durationFromSeconds(0) != 0 || durationFromSeconds(-1) != 0 {
+		t.Fatal("non-positive seconds must be 0")
+	}
+
+	tm := &uploadTimings{start: time.Now()}
+	if tm.sendDuration() <= 0 {
+		t.Fatal("sendDuration with only start must use now")
+	}
+	if tm.headerWaitDuration() != 0 {
+		t.Fatal("header wait without sendEnd must be 0")
+	}
+	tm.sendEnd = tm.start.Add(-time.Second)
+	if tm.sendDuration() != 0 {
+		t.Fatal("sendDuration must be 0 when end is before start")
+	}
+	tm.sendEnd = tm.start
+	tm.headersAt = tm.sendEnd.Add(-time.Second)
+	if tm.headerWaitDuration() != 0 {
+		t.Fatal("header wait must be 0 when headersAt is before sendEnd")
+	}
+
+	t.Cleanup(SetUploadStallTimeoutForTest(time.Second))
+	t.Cleanup(SetUploadWriteDelayForTest(time.Millisecond))
+}
+
+func TestNewUploadClientInsecure(t *testing.T) {
+	client := newUploadClient(false, 180*time.Second, DefaultUploadStallTimeout)
+	transport, ok := client.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("expected *http.Transport, got %T", client.Transport)
+	}
+	if transport.TLSClientConfig == nil || !transport.TLSClientConfig.InsecureSkipVerify {
+		t.Fatal("validateCert=false must skip TLS verify")
 	}
 }
 

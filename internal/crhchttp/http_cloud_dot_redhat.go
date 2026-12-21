@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"mime/multipart"
 	"net"
 	"net/http"
@@ -36,6 +37,10 @@ import (
 const DefaultUploadStallTimeout = 60 * time.Second
 
 const retryAfterMarker = "retry-after="
+
+// maxRetryAfterSeconds is the largest whole-second count that can be stored
+// in a time.Duration without overflowing.
+const maxRetryAfterSeconds = math.MaxInt64 / int64(time.Second)
 
 // Client is an http.Client
 var Client HTTPClient
@@ -394,13 +399,23 @@ func retryAfterSeconds(d time.Duration) int64 {
 		return 0
 	}
 	secs := int64(d / time.Second)
-	if d > time.Duration(secs)*time.Second {
+	if rem := d % time.Second; rem > 0 {
+		if secs >= maxRetryAfterSeconds {
+			return maxRetryAfterSeconds
+		}
 		secs++
 	}
-	if secs < 1 {
-		return 1
-	}
 	return secs
+}
+
+func durationFromSeconds(secs int64) time.Duration {
+	if secs <= 0 {
+		return 0
+	}
+	if secs >= maxRetryAfterSeconds {
+		return time.Duration(maxRetryAfterSeconds) * time.Second
+	}
+	return time.Duration(secs) * time.Second
 }
 
 // parseRetryAfterHeader reads RFC 9110 Retry-After (delta-seconds or HTTP-date).
@@ -411,10 +426,7 @@ func parseRetryAfterHeader(h string, now time.Time) time.Duration {
 		return 0
 	}
 	if secs, err := strconv.ParseInt(h, 10, 64); err == nil {
-		if secs <= 0 {
-			return 0
-		}
-		return time.Duration(secs) * time.Second
+		return durationFromSeconds(secs)
 	}
 	t, err := http.ParseTime(h)
 	if err != nil {
@@ -424,7 +436,7 @@ func parseRetryAfterHeader(h string, now time.Time) time.Duration {
 	if d <= 0 {
 		return 0
 	}
-	return time.Duration(retryAfterSeconds(d)) * time.Second
+	return durationFromSeconds(retryAfterSeconds(d))
 }
 
 // ConflictRetryAfter returns the 409 Retry-After wait encoded in an upload
@@ -446,7 +458,7 @@ func ConflictRetryAfter(uploadError string) time.Duration {
 	if err != nil || secs <= 0 {
 		return 0
 	}
-	return time.Duration(secs) * time.Second
+	return durationFromSeconds(secs)
 }
 
 func handleUploadConflict(resp *http.Response, requestID string) error {
@@ -612,6 +624,9 @@ func Upload(authConfig *AuthConfig, contentType, method, uri string, body io.Rea
 	}
 
 	resBody, err := ProcessResponse(resp)
+	if err == nil && resp.StatusCode != http.StatusAccepted {
+		err = fmt.Errorf("unexpected upload status: %s", uploadStatus)
+	}
 	logUploadResult(contentLength, timings, requestID, err)
 	log.Info("\n\n" + delimeter +
 		"\nmethod: " + resp.Request.Method +

@@ -566,6 +566,42 @@ func TestUploadFilesRetryCooldown(t *testing.T) {
 		}
 	})
 
+	t.Run("non-202 2xx keeps the archive and cools down", func(t *testing.T) {
+		var hits atomic.Int32
+		api := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			hits.Add(1)
+			_, _ = io.Copy(io.Discard, req.Body)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer api.Close()
+
+		cr, dirCfg, file, path := newUploadCR(t, api.URL, 0)
+		auth := &crhchttp.AuthConfig{Authentication: metricscfgv1beta1.ServiceAccount}
+		packager := &packaging.FilePackager{DirCfg: dirCfg}
+		r := &MetricsConfigReconciler{}
+		if err := r.uploadFiles(auth, cr, dirCfg, packager, []string{file}); err != nil {
+			t.Fatal(err)
+		}
+		if hits.Load() != 1 {
+			t.Fatalf("expected 1 POST, got %d", hits.Load())
+		}
+		if !strings.Contains(cr.Status.Upload.UploadError, "unexpected upload status") {
+			t.Fatalf("expected unexpected status error, got %+v", cr.Status.Upload)
+		}
+		if !cr.Status.Upload.LastSuccessfulUploadTime.IsZero() {
+			t.Fatal("non-202 must not stamp last_successful_upload_time")
+		}
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("non-202 must keep the archive: %v", err)
+		}
+		if err := r.uploadFiles(auth, cr, dirCfg, packager, []string{file}); err != nil {
+			t.Fatal(err)
+		}
+		if hits.Load() != 1 {
+			t.Fatalf("non-202 must start a cooldown, got %d POSTs", hits.Load())
+		}
+	})
+
 	t.Run("202 deletes the archive and does not block the next cycle", func(t *testing.T) {
 		var hits atomic.Int32
 		api := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -681,6 +717,7 @@ func TestUploadInCooldown(t *testing.T) {
 	t.Run("409 Retry-After still cooling down", func(t *testing.T) {
 		cr := &metricscfgv1beta1.MetricsConfig{}
 		cr.Status.Upload.LastUploadAttemptTime = metav1.NewTime(frozen.Add(-30 * time.Second))
+		cr.Status.Upload.LastUploadStatus = "409 Conflict"
 		cr.Status.Upload.UploadError = "upload conflict: assembly still in progress (HTTP 409); retry-after=60s"
 		if !uploadInCooldown(cr) {
 			t.Fatal("expected cooldown until Retry-After elapses")
@@ -689,9 +726,30 @@ func TestUploadInCooldown(t *testing.T) {
 	t.Run("409 Retry-After elapsed", func(t *testing.T) {
 		cr := &metricscfgv1beta1.MetricsConfig{}
 		cr.Status.Upload.LastUploadAttemptTime = metav1.NewTime(frozen.Add(-60 * time.Second))
+		cr.Status.Upload.LastUploadStatus = "409 Conflict"
 		cr.Status.Upload.UploadError = "upload conflict: assembly still in progress (HTTP 409); retry-after=60s"
 		if uploadInCooldown(cr) {
 			t.Fatal("cooldown ends when Retry-After elapses")
+		}
+	})
+	t.Run("same-second 202 then 409 still cools down", func(t *testing.T) {
+		stamp := metav1.NewTime(frozen)
+		cr := &metricscfgv1beta1.MetricsConfig{}
+		cr.Status.Upload.LastSuccessfulUploadTime = stamp
+		cr.Status.Upload.LastUploadAttemptTime = stamp
+		cr.Status.Upload.LastUploadStatus = "409 Conflict"
+		cr.Status.Upload.UploadError = "upload conflict: assembly still in progress (HTTP 409)"
+		if !uploadInCooldown(cr) {
+			t.Fatal("a 409 in the same second as a 202 must not look like success")
+		}
+	})
+	t.Run("non-409 error text cannot set Retry-After", func(t *testing.T) {
+		cr := &metricscfgv1beta1.MetricsConfig{}
+		cr.Status.Upload.LastUploadAttemptTime = metav1.NewTime(frozen.Add(-30 * time.Second))
+		cr.Status.Upload.LastUploadStatus = "500 Internal Server Error"
+		cr.Status.Upload.UploadError = "status: 500 | error response: retry-after=1s"
+		if !uploadInCooldown(cr) {
+			t.Fatal("500 body retry-after must not replace the 5-minute cooldown")
 		}
 	})
 }
