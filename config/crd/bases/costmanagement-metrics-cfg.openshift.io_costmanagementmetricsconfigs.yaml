@@ -221,11 +221,13 @@ spec:
                     minimum: 0
                     type: integer
                   upload_timeout:
-                    default: 30
+                    default: 180
                     description: |-
                       UploadTimeout is the time limit in seconds for each report upload, including
-                      sending the archive and reading the response. The default is 30 seconds.
-                      The maximum is 1200 seconds (20 minutes).
+                      sending the archive and reading the response. The default is 180 seconds.
+                      The maximum is 1200 seconds (20 minutes). SaaS can leave the default.
+                      On-premises deployments should align with KSO spec.auth.envoy.ingressTimeout
+                      (180 small/medium, 600 large/xlarge) and must not exceed the OpenShift Route timeout.
                     format: int64
                     maximum: 1200
                     minimum: 1
@@ -1031,6 +1033,14 @@ spec:
                   last_successful_upload_time:
                     description: LastSuccessfulUploadTime is a field of CostManagementMetricsConfig
                       that shows the time of the last successful upload.
+                    format: date-time
+                    nullable: true
+                    type: string
+                  last_upload_attempt_time:
+                    description: |-
+                      LastUploadAttemptTime is the time the last report upload POST finished, whether it
+                      succeeded or failed. An unsuccessful attempt starts a 5-minute cooldown before
+                      that archive is posted again.
                     format: date-time
                     nullable: true
                     type: string

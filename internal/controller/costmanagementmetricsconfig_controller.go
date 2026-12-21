@@ -44,7 +44,18 @@ import (
 	"github.com/project-koku/koku-metrics-operator/internal/storage"
 )
 
-const HOURS_IN_DAY int = 23 // first hour is 0: 0 -> 23 == 24 hrs
+const (
+	HOURS_IN_DAY int = 23 // first hour is 0: 0 -> 23 == 24 hrs
+
+	// reconcileRequeue is the idle heartbeat returned by Reconcile. It also
+	// defines the cooldown after an unsuccessful report POST so a status
+	// write cannot immediately retry the same archive.
+	reconcileRequeue = time.Minute * 5
+
+	// uploadRetryCooldown is how long to wait after a failed POST before
+	// posting that archive again. Independent of upload_cycle and upload_wait.
+	uploadRetryCooldown = reconcileRequeue
+)
 
 var (
 	GitCommit string
@@ -641,8 +652,36 @@ func packageFiles(p *packaging.FilePackager, cr *metricscfgv1beta1.MetricsConfig
 	}
 }
 
+// uploadInCooldown reports whether the last report POST was unsuccessful and
+// finished less than uploadRetryCooldown ago. Status-triggered reconciles,
+// CR edits, and RequeueAfter must all honor this so a failed attempt cannot
+// immediately POST the same archive again.
+func uploadInCooldown(cr *metricscfgv1beta1.MetricsConfig) bool {
+	lastAttempt := cr.Status.Upload.LastUploadAttemptTime
+	if lastAttempt.IsZero() {
+		return false
+	}
+	lastSuccess := cr.Status.Upload.LastSuccessfulUploadTime
+	// A successful 202 stamps both times with the same value, so Before is false.
+	if !lastSuccess.IsZero() && !lastSuccess.Before(&lastAttempt) {
+		return false
+	}
+	elapsed := now().Sub(lastAttempt.UTC())
+	return elapsed < uploadRetryCooldown
+}
+
+func logUploadCooldown(log gologr.Logger, cr *metricscfgv1beta1.MetricsConfig) {
+	log.Info("skipping upload: last unsuccessful POST is still within the 5-minute cooldown; keeping archive",
+		"last_upload_attempt_time", cr.Status.Upload.LastUploadAttemptTime.Time,
+		"cooldown", uploadRetryCooldown.String())
+}
+
 func filesToUpload(cr *metricscfgv1beta1.MetricsConfig, dirCfg *dirconfig.DirectoryConfig) ([]string, error) {
 	if !checkCycle(log, *cr.Status.Upload.UploadCycle, cr.Status.Upload.LastSuccessfulUploadTime, "upload") {
+		return nil, nil
+	}
+	if uploadInCooldown(cr) {
+		logUploadCooldown(log.WithName("filesToUpload"), cr)
 		return nil, nil
 	}
 	uploadFiles, err := dirCfg.Upload.GetFiles()
@@ -668,6 +707,11 @@ func (r *MetricsConfigReconciler) uploadFiles(authConfig *crhchttp.AuthConfig, c
 		return nil
 	}
 
+	if uploadInCooldown(cr) {
+		logUploadCooldown(log, cr)
+		return nil
+	}
+
 	log.Info("files ready for upload: " + strings.Join(uploadFiles, ", "))
 	log.Info(fmt.Sprintf("pausing for %d seconds before uploading", *cr.Status.Upload.UploadWait))
 	time.Sleep(time.Duration(*cr.Status.Upload.UploadWait) * time.Second)
@@ -690,7 +734,9 @@ func (r *MetricsConfigReconciler) uploadFiles(authConfig *crhchttp.AuthConfig, c
 			log.Error(err, "failed to set multipart body and headers")
 			return err
 		}
-		uploadStatus, uploadTime, requestID, err := crhchttp.Upload(authConfig, contentType, "POST", ingressURL, body, contentLength, manifestInfo, file, timeout)
+		uploadStatus, _, requestID, err := crhchttp.Upload(authConfig, contentType, "POST", ingressURL, body, contentLength, manifestInfo, file, timeout)
+		attemptTime := metav1.NewTime(now())
+		cr.Status.Upload.LastUploadAttemptTime = attemptTime
 		cr.Status.Upload.LastUploadStatus = uploadStatus
 		cr.Status.Upload.LastPayloadName = file
 		cr.Status.Upload.LastPayloadFiles = manifestInfo.Files
@@ -703,7 +749,7 @@ func (r *MetricsConfigReconciler) uploadFiles(authConfig *crhchttp.AuthConfig, c
 			return nil
 		}
 		if strings.Contains(uploadStatus, "202") {
-			cr.Status.Upload.LastSuccessfulUploadTime = uploadTime
+			cr.Status.Upload.LastSuccessfulUploadTime = attemptTime
 			// remove the tar.gz after a successful upload
 			log.Info("removing tar file since upload was successful")
 			if err := os.Remove(filepath.Join(dirCfg.Upload.Path, file)); err != nil {
@@ -984,7 +1030,9 @@ func (r *MetricsConfigReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 
 	// Initial returned result -> requeue reconcile after 5 min.
 	// This result is replaced if upload or status update results in error.
-	var result = ctrl.Result{RequeueAfter: time.Minute * 5}
+	// Failed POSTs also rely on this interval; last_upload_attempt_time still
+	// blocks an earlier status-watch reconcile from POSTing again.
+	var result = ctrl.Result{RequeueAfter: reconcileRequeue}
 	var errorSlice []error
 
 	if cr.Spec.Upload.UploadToggle != nil && *cr.Spec.Upload.UploadToggle {
