@@ -24,7 +24,7 @@ spec:
     check_cycle: int # default=1440, time in minutes to wait between source checks.
   upload: # optional
     ingress_path: string # default=/api/ingress/v1/upload/, the path of the Ingress API service
-    upload_timeout: int # default=180, 1 to 1200 whole seconds per report upload
+    upload_timeout: int # default=180, seconds to wait for the Ingress 202 after the archive is fully sent (1 to 1200)
     upload_wait: int # time to wait before uploading
     upload_cycle: int # default=360 , time in minutes between uploads
     upload_toggle: bool # default=true, turn upload on or off -> true means upload, false means do not upload
@@ -58,4 +58,4 @@ spec:
     upload_timeout: 600
 ```
 
-Check `status.upload.upload_timeout` for the effective value. The timer covers sending one archive and reading the response. If it expires after Koku has staged the archive, the operator retains the file and records `status.upload.last_upload_attempt_time`. The same archive is not posted again until 5 minutes have elapsed since that attempt, even if a status update retriggers reconcile immediately. The setting leaves the pre-upload wait, upload schedule, Prometheus queries, Sources requests and authentication unchanged.
+Check `status.upload.upload_timeout` for the effective header-wait value. `upload_timeout` is the time to wait for the Ingress 202 after the archive has been fully sent, not total POST time. A TCP write that makes no progress fails after 60 seconds, and the whole POST is capped at 1200 seconds. On-premises, still align with KSO Envoy/HAProxy total request timeout (those clocks include the body). If the 202 wait expires after Koku has staged the archive, or Ingress returns HTTP 409 because assembly is still in progress, the operator retains the file and records `status.upload.last_upload_attempt_time`. The same archive is not posted again until 5 minutes have elapsed since that attempt (or `Retry-After` on a 409), even if a status update retriggers reconcile immediately. The setting leaves the pre-upload wait, upload schedule, Prometheus queries, Sources requests and authentication unchanged.

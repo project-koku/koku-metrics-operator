@@ -9,6 +9,7 @@ import (
 	"archive/tar"
 	"compress/gzip"
 	"context"
+	"crypto/rand"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -31,6 +32,11 @@ import (
 
 func writeTestPayload(t *testing.T, path string) {
 	t.Helper()
+	writeTestPayloadWithPadding(t, path, 0)
+}
+
+func writeTestPayloadWithPadding(t *testing.T, path string, padding int) {
+	t.Helper()
 	f, err := os.Create(path)
 	if err != nil {
 		t.Fatalf("create payload: %v", err)
@@ -44,6 +50,18 @@ func writeTestPayload(t *testing.T, path string) {
 	}
 	if _, err := tw.Write(manifest); err != nil {
 		t.Fatalf("write tar body: %v", err)
+	}
+	if padding > 0 {
+		extra := make([]byte, padding)
+		if _, err := rand.Read(extra); err != nil {
+			t.Fatalf("pad payload: %v", err)
+		}
+		if err := tw.WriteHeader(&tar.Header{Name: "padding.bin", Mode: 0o600, Size: int64(len(extra))}); err != nil {
+			t.Fatalf("write padding header: %v", err)
+		}
+		if _, err := tw.Write(extra); err != nil {
+			t.Fatalf("write padding: %v", err)
+		}
 	}
 	if err := tw.Close(); err != nil {
 		t.Fatalf("close tar: %v", err)
@@ -151,11 +169,8 @@ func TestUploadFilesValidatesIngressURL(t *testing.T) {
 func TestUploadFilesTimeout(t *testing.T) {
 	api := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		_, _ = io.Copy(io.Discard, req.Body)
-		select {
-		case <-req.Context().Done():
-		case <-time.After(5 * time.Second):
-			w.WriteHeader(http.StatusAccepted)
-		}
+		time.Sleep(3 * time.Second)
+		w.WriteHeader(http.StatusAccepted)
 	}))
 	defer api.Close()
 
@@ -176,8 +191,8 @@ func TestUploadFilesTimeout(t *testing.T) {
 	if err := r.uploadFiles(auth, cr, dirCfg, &packaging.FilePackager{DirCfg: dirCfg}, []string{file}); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(cr.Status.Upload.UploadError, "deadline exceeded") {
-		t.Fatalf("expected upload timeout, got %+v", cr.Status.Upload)
+	if !strings.Contains(cr.Status.Upload.UploadError, "timeout awaiting response headers") {
+		t.Fatalf("expected header wait timeout, got %+v", cr.Status.Upload)
 	}
 	if _, err := os.Stat(path); err != nil {
 		t.Fatalf("timed-out upload must keep the archive for retry: %v", err)
@@ -194,6 +209,108 @@ func TestUploadFilesTimeout(t *testing.T) {
 	ReflectSpec(r, cr)
 	if timeout := cr.Status.Upload.UploadTimeout; timeout == nil || *timeout != metricscfgv1beta1.DefaultUploadTimeout {
 		t.Fatalf("removing the timeout must restore the %d second default", metricscfgv1beta1.DefaultUploadTimeout)
+	}
+}
+
+func TestUploadFilesSlowSendSucceedsWhenLongerThanUploadTimeout(t *testing.T) {
+	// Acceptance: body send may exceed upload_timeout; a prompt 202 after
+	// the last byte must still succeed. Client.Timeout would have failed this.
+	// Loopback TCP buffers hide server-side backpressure, so delay writes
+	// (~10ms/KiB * 256KiB ≈ 2.5s) to make send time exceed the 1s header wait.
+	t.Cleanup(crhchttp.SetUploadWriteDelayForTest(10 * time.Millisecond))
+
+	api := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		_, _ = io.Copy(io.Discard, req.Body)
+		w.Header().Set("x-rh-insights-request-id", "slow-send")
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer api.Close()
+
+	dirCfg := &dirconfig.DirectoryConfig{}
+	dirCfg.Upload.Path = t.TempDir()
+	const file = "payload.tar.gz"
+	path := filepath.Join(dirCfg.Upload.Path, file)
+	writeTestPayloadWithPadding(t, path, 256<<10)
+
+	cr := &metricscfgv1beta1.MetricsConfig{}
+	cr.Spec.APIURL = api.URL
+	cr.Spec.Upload.UploadCycle = new(metricscfgv1beta1.DefaultUploadCycle)
+	cr.Spec.Upload.UploadWait = new(int64)
+	cr.Spec.Upload.UploadTimeout = new(int64(1))
+	ReflectSpec(&MetricsConfigReconciler{}, cr)
+
+	r := &MetricsConfigReconciler{}
+	auth := &crhchttp.AuthConfig{Authentication: metricscfgv1beta1.ServiceAccount}
+	if err := r.uploadFiles(auth, cr, dirCfg, &packaging.FilePackager{DirCfg: dirCfg}, []string{file}); err != nil {
+		t.Fatal(err)
+	}
+	if cr.Status.Upload.UploadError != "" {
+		t.Fatalf("slow send then 202 must succeed with upload_timeout=1s, got %s", cr.Status.Upload.UploadError)
+	}
+	if !strings.Contains(cr.Status.Upload.LastUploadStatus, "202") {
+		t.Fatalf("expected 202, got %q", cr.Status.Upload.LastUploadStatus)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("successful upload must delete the archive, stat: %v", err)
+	}
+	if cr.Status.Upload.LastSuccessfulUploadTime.IsZero() {
+		t.Fatal("successful slow send must stamp last_successful_upload_time")
+	}
+}
+
+func TestUploadFilesStallTimeout(t *testing.T) {
+	t.Cleanup(crhchttp.SetUploadStallTimeoutForTest(time.Second))
+	t.Cleanup(crhchttp.SetUploadWriteBufferForTest(4 << 10))
+
+	var hits atomic.Int32
+	api := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		hits.Add(1)
+		buf := make([]byte, 64)
+		_, _ = req.Body.Read(buf)
+		time.Sleep(2 * time.Second)
+		_, _ = io.Copy(io.Discard, req.Body)
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer api.Close()
+
+	dirCfg := &dirconfig.DirectoryConfig{}
+	dirCfg.Upload.Path = t.TempDir()
+	const file = "payload.tar.gz"
+	path := filepath.Join(dirCfg.Upload.Path, file)
+	writeTestPayloadWithPadding(t, path, 256<<10)
+
+	cr := &metricscfgv1beta1.MetricsConfig{}
+	cr.Spec.APIURL = api.URL
+	cr.Spec.Upload.UploadCycle = new(metricscfgv1beta1.DefaultUploadCycle)
+	cr.Spec.Upload.UploadWait = new(int64)
+	// Header wait is long so a stall, not ResponseHeaderTimeout, is the failure.
+	cr.Spec.Upload.UploadTimeout = new(int64(30))
+	ReflectSpec(&MetricsConfigReconciler{}, cr)
+
+	r := &MetricsConfigReconciler{}
+	auth := &crhchttp.AuthConfig{Authentication: metricscfgv1beta1.ServiceAccount}
+	packager := &packaging.FilePackager{DirCfg: dirCfg}
+	if err := r.uploadFiles(auth, cr, dirCfg, packager, []string{file}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(cr.Status.Upload.UploadError, "upload stalled") {
+		t.Fatalf("expected stall error, got %+v", cr.Status.Upload)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("stalled upload must keep the archive: %v", err)
+	}
+	if cr.Status.Upload.LastUploadAttemptTime.IsZero() {
+		t.Fatal("stall must stamp last_upload_attempt_time")
+	}
+	if !cr.Status.Upload.LastSuccessfulUploadTime.IsZero() {
+		t.Fatal("stall must not stamp last_successful_upload_time")
+	}
+
+	if err := r.uploadFiles(auth, cr, dirCfg, packager, []string{file}); err != nil {
+		t.Fatal(err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("stall must start a 5m cooldown, got %d POSTs", hits.Load())
 	}
 }
 
@@ -260,11 +377,8 @@ func TestUploadFilesRetryCooldown(t *testing.T) {
 		api := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 			hits.Add(1)
 			_, _ = io.Copy(io.Discard, req.Body)
-			select {
-			case <-req.Context().Done():
-			case <-time.After(5 * time.Second):
-				w.WriteHeader(http.StatusAccepted)
-			}
+			time.Sleep(3 * time.Second)
+			w.WriteHeader(http.StatusAccepted)
 		}))
 		defer api.Close()
 
@@ -278,8 +392,8 @@ func TestUploadFilesRetryCooldown(t *testing.T) {
 		if hits.Load() != 1 {
 			t.Fatalf("expected 1 POST, got %d", hits.Load())
 		}
-		if !strings.Contains(cr.Status.Upload.UploadError, "deadline exceeded") {
-			t.Fatalf("expected timeout, got %+v", cr.Status.Upload)
+		if !strings.Contains(cr.Status.Upload.UploadError, "timeout awaiting response headers") {
+			t.Fatalf("expected header wait timeout, got %+v", cr.Status.Upload)
 		}
 		if cr.Status.Upload.LastUploadAttemptTime.IsZero() {
 			t.Fatal("timeout must stamp last_upload_attempt_time")
@@ -311,6 +425,107 @@ func TestUploadFilesRetryCooldown(t *testing.T) {
 		}
 		if hits.Load() != 2 {
 			t.Fatalf("after 5 minutes the archive must be POSTed again, got %d", hits.Load())
+		}
+	})
+
+	t.Run("409 keeps archive and cools down until wait elapses", func(t *testing.T) {
+		var hits atomic.Int32
+		api := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			hits.Add(1)
+			_, _ = io.Copy(io.Discard, req.Body)
+			w.Header().Set("x-rh-insights-request-id", "req-409")
+			w.WriteHeader(http.StatusConflict)
+		}))
+		defer api.Close()
+
+		cr, dirCfg, file, path := newUploadCR(t, api.URL, 0)
+		auth := &crhchttp.AuthConfig{Authentication: metricscfgv1beta1.ServiceAccount}
+		packager := &packaging.FilePackager{DirCfg: dirCfg}
+		r := &MetricsConfigReconciler{}
+		if err := r.uploadFiles(auth, cr, dirCfg, packager, []string{file}); err != nil {
+			t.Fatal(err)
+		}
+		if hits.Load() != 1 {
+			t.Fatalf("expected 1 POST, got %d", hits.Load())
+		}
+		if !strings.Contains(cr.Status.Upload.LastUploadStatus, "409") {
+			t.Fatalf("expected 409 status, got %+v", cr.Status.Upload)
+		}
+		if !strings.Contains(cr.Status.Upload.UploadError, "assembly still in progress") {
+			t.Fatalf("expected in-progress error, got %+v", cr.Status.Upload)
+		}
+		if cr.Status.Upload.LastUploadAttemptTime.IsZero() {
+			t.Fatal("409 must stamp last_upload_attempt_time")
+		}
+		if !cr.Status.Upload.LastSuccessfulUploadTime.IsZero() {
+			t.Fatal("409 must not stamp last_successful_upload_time")
+		}
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("409 must keep the archive: %v", err)
+		}
+
+		if err := r.uploadFiles(auth, cr, dirCfg, packager, []string{file}); err != nil {
+			t.Fatal(err)
+		}
+		if hits.Load() != 1 {
+			t.Fatalf("409 must start a cooldown, got %d POSTs", hits.Load())
+		}
+
+		attempted := cr.Status.Upload.LastUploadAttemptTime.Time
+		now = func() time.Time { return attempted.Add(uploadRetryCooldown) }
+		t.Cleanup(func() { now = time.Now })
+
+		if err := r.uploadFiles(auth, cr, dirCfg, packager, []string{file}); err != nil {
+			t.Fatal(err)
+		}
+		if hits.Load() != 2 {
+			t.Fatalf("after 5 minutes the archive must be POSTed again, got %d", hits.Load())
+		}
+	})
+
+	t.Run("409 Retry-After is preferred over the 5m default", func(t *testing.T) {
+		var hits atomic.Int32
+		api := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			hits.Add(1)
+			_, _ = io.Copy(io.Discard, req.Body)
+			w.Header().Set("Retry-After", "2")
+			w.WriteHeader(http.StatusConflict)
+		}))
+		defer api.Close()
+
+		cr, dirCfg, file, path := newUploadCR(t, api.URL, 0)
+		auth := &crhchttp.AuthConfig{Authentication: metricscfgv1beta1.ServiceAccount}
+		packager := &packaging.FilePackager{DirCfg: dirCfg}
+		r := &MetricsConfigReconciler{}
+		if err := r.uploadFiles(auth, cr, dirCfg, packager, []string{file}); err != nil {
+			t.Fatal(err)
+		}
+		if hits.Load() != 1 {
+			t.Fatalf("expected 1 POST, got %d", hits.Load())
+		}
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("409 must keep the archive: %v", err)
+		}
+		if crhchttp.ConflictRetryAfter(cr.Status.Upload.UploadError) != 2*time.Second {
+			t.Fatalf("expected retry-after=2s in upload error, got %q", cr.Status.Upload.UploadError)
+		}
+
+		if err := r.uploadFiles(auth, cr, dirCfg, packager, []string{file}); err != nil {
+			t.Fatal(err)
+		}
+		if hits.Load() != 1 {
+			t.Fatalf("Retry-After must block the immediate Status().Update requeue, got %d POSTs", hits.Load())
+		}
+
+		attempted := cr.Status.Upload.LastUploadAttemptTime.Time
+		now = func() time.Time { return attempted.Add(2 * time.Second) }
+		t.Cleanup(func() { now = time.Now })
+
+		if err := r.uploadFiles(auth, cr, dirCfg, packager, []string{file}); err != nil {
+			t.Fatal(err)
+		}
+		if hits.Load() != 2 {
+			t.Fatalf("after Retry-After the archive must be POSTed again, got %d", hits.Load())
 		}
 	})
 
@@ -461,6 +676,22 @@ func TestUploadInCooldown(t *testing.T) {
 		cr.Status.Upload.LastUploadAttemptTime = metav1.NewTime(frozen.Add(-time.Minute))
 		if !uploadInCooldown(cr) {
 			t.Fatal("expected cooldown after a later failed POST")
+		}
+	})
+	t.Run("409 Retry-After still cooling down", func(t *testing.T) {
+		cr := &metricscfgv1beta1.MetricsConfig{}
+		cr.Status.Upload.LastUploadAttemptTime = metav1.NewTime(frozen.Add(-30 * time.Second))
+		cr.Status.Upload.UploadError = "upload conflict: assembly still in progress (HTTP 409); retry-after=60s"
+		if !uploadInCooldown(cr) {
+			t.Fatal("expected cooldown until Retry-After elapses")
+		}
+	})
+	t.Run("409 Retry-After elapsed", func(t *testing.T) {
+		cr := &metricscfgv1beta1.MetricsConfig{}
+		cr.Status.Upload.LastUploadAttemptTime = metav1.NewTime(frozen.Add(-60 * time.Second))
+		cr.Status.Upload.UploadError = "upload conflict: assembly still in progress (HTTP 409); retry-after=60s"
+		if uploadInCooldown(cr) {
+			t.Fatal("cooldown ends when Retry-After elapses")
 		}
 	})
 }

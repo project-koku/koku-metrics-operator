@@ -13,11 +13,15 @@ import (
 	"fmt"
 	"io"
 	"mime/multipart"
+	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/http/httputil"
 	"net/textproto"
 	"os"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -27,10 +31,29 @@ import (
 	"github.com/project-koku/koku-metrics-operator/internal/packaging"
 )
 
+// DefaultUploadStallTimeout is how long a TCP write may block without
+// progress before the report POST is aborted. It is not a CR field.
+const DefaultUploadStallTimeout = 60 * time.Second
+
+const retryAfterMarker = "retry-after="
+
 // Client is an http.Client
 var Client HTTPClient
 var log = logr.Log.WithName("crc_http")
 var delimeter = strings.Repeat("=", 100)
+
+// uploadStallTimeout is the send-stall budget used by Upload. Tests may
+// override it via SetUploadStallTimeoutForTest; production stays at 60s.
+var uploadStallTimeout = DefaultUploadStallTimeout
+
+// uploadTestWriteBuffer, when > 0, shrinks the TCP send buffer so tests can
+// fill it without multi-megabyte payloads. Production leaves the OS default.
+var uploadTestWriteBuffer int
+
+// uploadTestByteWriteDelay, when > 0, sleeps this duration per kilobyte in
+// each Write so tests can make send time exceed upload_timeout on loopback
+// (where kernel buffers hide server-side backpressure).
+var uploadTestByteWriteDelay time.Duration
 
 // HTTPClient gives us a testable interface
 type HTTPClient interface {
@@ -146,7 +169,8 @@ func SetupRequest(authConfig *AuthConfig, contentType, method, uri string, body 
 	return req, nil
 }
 
-// GetClient Return client with certificate handling based on configuration
+// GetClient Return client with certificate handling based on configuration.
+// Sources, credential checks, and token fetch keep a short overall Timeout.
 func GetClient(validateCert bool) HTTPClient {
 	return newClient(validateCert, 30*time.Second)
 }
@@ -163,6 +187,330 @@ func newClient(validateCert bool, timeout time.Duration) *http.Client {
 	}
 
 	return &http.Client{Timeout: timeout, Transport: transport, CheckRedirect: checkRedirect}
+}
+
+// newUploadClient builds the HTTP client used only for report POSTs.
+// Client.Timeout is left at 0 so a slow but progressing body send cannot
+// abort the request. ResponseHeaderTimeout (headerTimeout) is the time to
+// wait for the Ingress 202 after the archive is fully written. Each TCP
+// write is given stallTimeout to make progress. HTTP/2 is disabled so
+// ResponseHeaderTimeout is honored.
+func newUploadClient(validateCert bool, headerTimeout, stallTimeout time.Duration) *http.Client {
+	log := log.WithName("GetClient")
+
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	if !validateCert {
+		log.Info("disabling certificate validation")
+		transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+	}
+	transport.ResponseHeaderTimeout = headerTimeout
+	transport.ForceAttemptHTTP2 = false
+	transport.TLSNextProto = make(map[string]func(authority string, c *tls.Conn) http.RoundTripper)
+	applyStallDial(transport, stallTimeout)
+
+	return &http.Client{Transport: transport, CheckRedirect: checkRedirect}
+}
+
+func applyStallDial(transport *http.Transport, stall time.Duration) {
+	baseDial := transport.DialContext
+	if baseDial == nil {
+		d := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+		baseDial = d.DialContext
+	}
+	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		c, err := baseDial(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		return wrapStallConn(c, stall), nil
+	}
+	if transport.DialTLSContext != nil {
+		baseTLS := transport.DialTLSContext
+		transport.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			c, err := baseTLS(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			return wrapStallConn(c, stall), nil
+		}
+	}
+}
+
+type stallConn struct {
+	net.Conn
+	stall time.Duration
+}
+
+func wrapStallConn(c net.Conn, stall time.Duration) net.Conn {
+	if buf := uploadTestWriteBuffer; buf > 0 {
+		if tc, ok := c.(*net.TCPConn); ok {
+			_ = tc.SetWriteBuffer(buf)
+			_ = tc.SetReadBuffer(buf)
+		}
+	}
+	if stall <= 0 {
+		return c
+	}
+	return &stallConn{Conn: c, stall: stall}
+}
+
+func (c *stallConn) Write(p []byte) (int, error) {
+	if d := uploadTestByteWriteDelay; d > 0 && len(p) > 0 {
+		time.Sleep(d * time.Duration(len(p)) / 1024)
+	}
+	if err := c.SetWriteDeadline(time.Now().Add(c.stall)); err != nil {
+		return 0, err
+	}
+	n, err := c.Conn.Write(p)
+	// Clear the write deadline so it cannot fire while waiting for the 202.
+	// ResponseHeaderTimeout covers that wait after the last byte is written.
+	clearErr := c.SetWriteDeadline(time.Time{})
+	if err != nil {
+		if isTimeoutErr(err) {
+			return n, fmt.Errorf("upload stalled: no progress writing the archive: %w", err)
+		}
+		return n, err
+	}
+	if clearErr != nil {
+		return n, clearErr
+	}
+	return n, nil
+}
+
+func isTimeoutErr(err error) bool {
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+type uploadTimings struct {
+	mu        sync.Mutex
+	start     time.Time
+	sendStart time.Time
+	sendEnd   time.Time
+	headersAt time.Time
+}
+
+func (t *uploadTimings) markSendStart() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.sendStart.IsZero() {
+		t.sendStart = time.Now()
+	}
+}
+
+func (t *uploadTimings) markSendEnd() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.sendEnd = time.Now()
+}
+
+func (t *uploadTimings) markHeaders() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.headersAt = time.Now()
+}
+
+func (t *uploadTimings) sendDuration() time.Duration {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	start := t.sendStart
+	if start.IsZero() {
+		start = t.start
+	}
+	end := t.sendEnd
+	if end.IsZero() {
+		end = time.Now()
+	}
+	if end.Before(start) {
+		return 0
+	}
+	return end.Sub(start)
+}
+
+func (t *uploadTimings) headerWaitDuration() time.Duration {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	start := t.sendEnd
+	if start.IsZero() {
+		return 0
+	}
+	end := t.headersAt
+	if end.IsZero() {
+		end = time.Now()
+	}
+	if end.Before(start) {
+		return 0
+	}
+	return end.Sub(start)
+}
+
+func uploadFailureKind(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	switch {
+	case strings.Contains(msg, "upload stalled"):
+		return "stall"
+	case strings.Contains(msg, "timeout awaiting response headers"):
+		return "header_timeout"
+	case strings.Contains(msg, "absolute cap") || errors.Is(err, context.DeadlineExceeded):
+		return "absolute_cap"
+	case isUploadConflict(err):
+		return "conflict"
+	default:
+		return "request_error"
+	}
+}
+
+// UploadConflictError is returned when Ingress/Koku responds 409 because the
+// report assembly is still in flight or already processing.
+type UploadConflictError struct {
+	RetryAfter time.Duration
+	RequestID  string
+}
+
+func (e *UploadConflictError) Error() string {
+	msg := "upload conflict: assembly still in progress (HTTP 409)"
+	if e == nil {
+		return msg
+	}
+	if secs := retryAfterSeconds(e.RetryAfter); secs > 0 {
+		return fmt.Sprintf("%s; retry-after=%ds", msg, secs)
+	}
+	return msg
+}
+
+func isUploadConflict(err error) bool {
+	var conflict *UploadConflictError
+	return errors.As(err, &conflict) || strings.Contains(err.Error(), "assembly still in progress")
+}
+
+func retryAfterSeconds(d time.Duration) int64 {
+	if d <= 0 {
+		return 0
+	}
+	secs := int64(d / time.Second)
+	if d > time.Duration(secs)*time.Second {
+		secs++
+	}
+	if secs < 1 {
+		return 1
+	}
+	return secs
+}
+
+// parseRetryAfterHeader reads RFC 9110 Retry-After (delta-seconds or HTTP-date).
+// Invalid or non-positive values return 0 so callers fall back to the 5-minute cooldown.
+func parseRetryAfterHeader(h string, now time.Time) time.Duration {
+	h = strings.TrimSpace(h)
+	if h == "" {
+		return 0
+	}
+	if secs, err := strconv.ParseInt(h, 10, 64); err == nil {
+		if secs <= 0 {
+			return 0
+		}
+		return time.Duration(secs) * time.Second
+	}
+	t, err := http.ParseTime(h)
+	if err != nil {
+		return 0
+	}
+	d := t.Sub(now)
+	if d <= 0 {
+		return 0
+	}
+	return time.Duration(retryAfterSeconds(d)) * time.Second
+}
+
+// ConflictRetryAfter returns the 409 Retry-After wait encoded in an upload
+// error string. 0 means the caller should use the default 5-minute cooldown.
+func ConflictRetryAfter(uploadError string) time.Duration {
+	i := strings.LastIndex(uploadError, retryAfterMarker)
+	if i < 0 {
+		return 0
+	}
+	rest := uploadError[i+len(retryAfterMarker):]
+	end := 0
+	for end < len(rest) && rest[end] >= '0' && rest[end] <= '9' {
+		end++
+	}
+	if end == 0 {
+		return 0
+	}
+	secs, err := strconv.ParseInt(rest[:end], 10, 64)
+	if err != nil || secs <= 0 {
+		return 0
+	}
+	return time.Duration(secs) * time.Second
+}
+
+func handleUploadConflict(resp *http.Response, requestID string) error {
+	raw := resp.Header.Get("Retry-After")
+	retryAfter := parseRetryAfterHeader(raw, time.Now())
+	_, _ = io.Copy(io.Discard, resp.Body)
+	log.WithName("Upload").Info("upload conflict: assembly still in progress",
+		"status", resp.StatusCode,
+		"x-rh-insights-request-id", requestID,
+		"retry_after", raw,
+	)
+	return &UploadConflictError{RetryAfter: retryAfter, RequestID: requestID}
+}
+
+func wrapUploadRequestError(err error) error {
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	switch {
+	case strings.Contains(msg, "upload stalled"):
+		return fmt.Errorf("could not send the request: %w", err)
+	case strings.Contains(msg, "timeout awaiting response headers"):
+		return fmt.Errorf("could not send the request: timeout awaiting response headers: %w", err)
+	case errors.Is(err, context.DeadlineExceeded):
+		return fmt.Errorf("could not send the request: upload exceeded the %s absolute cap: %w",
+			time.Duration(metricscfgv1beta1.MaxUploadTimeout)*time.Second, err)
+	default:
+		return fmt.Errorf("could not send the request: %w", err)
+	}
+}
+
+func logUploadResult(contentLength int64, timings *uploadTimings, requestID string, err error) {
+	log.WithName("Upload").Info("report upload finished",
+		"content_length", contentLength,
+		"send_seconds", timings.sendDuration().Seconds(),
+		"header_wait_seconds", timings.headerWaitDuration().Seconds(),
+		"x-rh-insights-request-id", requestID,
+		"failure", uploadFailureKind(err),
+	)
+}
+
+// SetUploadStallTimeoutForTest overrides the send-stall timeout. The returned
+// function restores the previous value. Production stays at 60s.
+func SetUploadStallTimeoutForTest(d time.Duration) func() {
+	prev := uploadStallTimeout
+	uploadStallTimeout = d
+	return func() { uploadStallTimeout = prev }
+}
+
+// SetUploadWriteBufferForTest shrinks the TCP send buffer so tests can fill it
+// without multi-megabyte payloads. Production leaves the OS default.
+func SetUploadWriteBufferForTest(n int) func() {
+	prev := uploadTestWriteBuffer
+	uploadTestWriteBuffer = n
+	return func() { uploadTestWriteBuffer = prev }
+}
+
+// SetUploadWriteDelayForTest sleeps d per kilobyte written so tests can make
+// archive send exceed upload_timeout without depending on TCP backpressure.
+func SetUploadWriteDelayForTest(d time.Duration) func() {
+	prev := uploadTestByteWriteDelay
+	uploadTestByteWriteDelay = d
+	return func() { uploadTestByteWriteDelay = prev }
 }
 
 // checkRedirect only follows redirects that stay on the scheme and host of the
@@ -210,7 +558,10 @@ func ProcessResponse(resp *http.Response) ([]byte, error) {
 	return nil, fmt.Errorf("unexpected response: %d", resp.StatusCode)
 }
 
-// Upload Send data to console.redhat.com
+// Upload Send data to console.redhat.com.
+// timeout is the time to wait for the Ingress 202 after the archive has been
+// fully sent (Transport.ResponseHeaderTimeout). Send time is bounded by the
+// stall write deadline and the whole Do() by MaxUploadTimeout.
 func Upload(authConfig *AuthConfig, contentType, method, uri string, body io.Reader, contentLength int64, fileInfo packaging.FileInfoManifest, file string, timeout time.Duration) (string, metav1.Time, string, error) {
 	log := log.WithName("Upload")
 	currentTime := metav1.Now()
@@ -224,22 +575,49 @@ func Upload(authConfig *AuthConfig, contentType, method, uri string, body io.Rea
 	// upload used; the body itself still streams from disk via io.Pipe.
 	req.ContentLength = contentLength
 
-	client := newClient(authConfig.ValidateCert, timeout)
+	absCtx, cancel := context.WithTimeout(context.Background(), time.Duration(metricscfgv1beta1.MaxUploadTimeout)*time.Second)
+	defer cancel()
+
+	timings := &uploadTimings{start: time.Now()}
+	trace := &httptrace.ClientTrace{
+		WroteHeaders: func() {
+			timings.markSendStart()
+		},
+		WroteRequest: func(httptrace.WroteRequestInfo) {
+			timings.markSendEnd()
+		},
+		GotFirstResponseByte: func() {
+			timings.markHeaders()
+		},
+	}
+	req = req.WithContext(httptrace.WithClientTrace(absCtx, trace))
+
+	client := newUploadClient(authConfig.ValidateCert, timeout, uploadStallTimeout)
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", currentTime, "", fmt.Errorf("could not send the request: %v", err)
+		err = wrapUploadRequestError(err)
+		logUploadResult(contentLength, timings, "", err)
+		return "", currentTime, "", err
 	}
 	defer resp.Body.Close()
 
+	requestID := resp.Header.Get("x-rh-insights-request-id")
 	uploadStatus := fmt.Sprintf("%d ", resp.StatusCode) + string(http.StatusText(resp.StatusCode))
 	uploadTime := metav1.Now()
 
+	if resp.StatusCode == http.StatusConflict {
+		err := handleUploadConflict(resp, requestID)
+		logUploadResult(contentLength, timings, requestID, err)
+		return uploadStatus, currentTime, requestID, err
+	}
+
 	resBody, err := ProcessResponse(resp)
+	logUploadResult(contentLength, timings, requestID, err)
 	log.Info("\n\n" + delimeter +
 		"\nmethod: " + resp.Request.Method +
 		"\nstatus: " + fmt.Sprint(resp.StatusCode) +
 		"\nURL: " + fmt.Sprint(resp.Request.URL) +
-		"\nx-rh-insights-request-id: " + resp.Header.Get("x-rh-insights-request-id") +
+		"\nx-rh-insights-request-id: " + requestID +
 		"\nPackaged file name: " + file +
 		"\nFiles included: " + fmt.Sprint(fileInfo.Files) +
 		"\nManifest ID: " + fileInfo.UUID +
@@ -248,8 +626,8 @@ func Upload(authConfig *AuthConfig, contentType, method, uri string, body io.Rea
 		"\n" + delimeter + "\n\n")
 
 	if err != nil {
-		return uploadStatus, currentTime, resp.Header.Get("x-rh-insights-request-id"), err
+		return uploadStatus, currentTime, requestID, err
 	}
 
-	return uploadStatus, uploadTime, resp.Header.Get("x-rh-insights-request-id"), nil
+	return uploadStatus, uploadTime, requestID, nil
 }

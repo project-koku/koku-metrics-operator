@@ -144,11 +144,13 @@ type UploadSpec struct {
 	// +kubebuilder:default=`/api/ingress/v1/upload`
 	IngressAPIPath string `json:"ingress_path"`
 
-	// UploadTimeout is the time limit in seconds for each report upload, including
-	// sending the archive and reading the response. The default is 180 seconds.
-	// The maximum is 1200 seconds (20 minutes). SaaS can leave the default.
-	// On-premises deployments should align with KSO spec.auth.envoy.ingressTimeout
-	// (180 small/medium, 600 large/xlarge) and must not exceed the OpenShift Route timeout.
+	// UploadTimeout is the time in seconds to wait for the Ingress 202 after the
+	// archive has been fully sent. Send time is not counted: a TCP write that
+	// makes no progress fails after 60 seconds, and the whole POST is capped at
+	// 1200 seconds. The default is 180 seconds. The maximum is 1200 seconds.
+	// SaaS can leave the default. On-premises deployments should align with KSO
+	// spec.auth.envoy.ingressTimeout (180 small/medium, 600 large/xlarge); those
+	// clocks still include the body, and must not exceed the OpenShift Route timeout.
 	// +optional
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=1200
@@ -345,7 +347,8 @@ type UploadStatus struct {
 	// The default is true
 	UploadToggle *bool `json:"upload,omitempty"`
 
-	// UploadTimeout is the effective time limit in seconds for each report upload.
+	// UploadTimeout is the effective time in seconds to wait for the Ingress 202
+	// after the archive has been fully sent.
 	UploadTimeout *int64 `json:"upload_timeout,omitempty"`
 
 	// UploadWait is a field of CostManagementMetricsConfig to represent the time to wait before sending an upload.

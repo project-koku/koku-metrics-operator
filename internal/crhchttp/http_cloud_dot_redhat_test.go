@@ -7,6 +7,7 @@ package crhchttp
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -57,6 +58,23 @@ func TestGetClient(t *testing.T) {
 				t.Errorf("'%s' expected insecureSkipVerify to be %v, got %v", tt.name, tt.insecureSkipVerify, transport.TLSClientConfig.InsecureSkipVerify)
 			}
 		})
+	}
+}
+
+func TestNewUploadClient(t *testing.T) {
+	client := newUploadClient(false, 180*time.Second, DefaultUploadStallTimeout)
+	if client.Timeout != 0 {
+		t.Fatalf("upload client must not set Client.Timeout, got %s", client.Timeout)
+	}
+	transport, ok := client.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("expected *http.Transport, got %T", client.Transport)
+	}
+	if transport.ResponseHeaderTimeout != 180*time.Second {
+		t.Fatalf("ResponseHeaderTimeout = %s, want 180s", transport.ResponseHeaderTimeout)
+	}
+	if transport.ForceAttemptHTTP2 {
+		t.Fatal("upload client must disable HTTP/2 so ResponseHeaderTimeout is honored")
 	}
 }
 
@@ -284,6 +302,99 @@ func TestUploadSetupFailure(t *testing.T) {
 	_, _, _, err = Upload(auth, contentType, "POST", "://bad-uri", body, contentLength, packaging.FileInfoManifest{}, "test-payload.tar.gz", 30*time.Second)
 	if err == nil || !strings.Contains(err.Error(), "could not setup the request") {
 		t.Errorf("expected setup error, got: %v", err)
+	}
+}
+
+func TestParseRetryAfterHeader(t *testing.T) {
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	tests := []struct {
+		name string
+		h    string
+		want time.Duration
+	}{
+		{name: "empty", h: "", want: 0},
+		{name: "seconds", h: "30", want: 30 * time.Second},
+		{name: "zero seconds uses default cooldown", h: "0", want: 0},
+		{name: "negative seconds uses default cooldown", h: "-1", want: 0},
+		{name: "http-date future", h: now.Add(45 * time.Second).Format(http.TimeFormat), want: 45 * time.Second},
+		{name: "http-date past uses default cooldown", h: now.Add(-time.Minute).Format(http.TimeFormat), want: 0},
+		{name: "garbage uses default cooldown", h: "soon", want: 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := parseRetryAfterHeader(tt.h, now); got != tt.want {
+				t.Fatalf("parseRetryAfterHeader(%q) = %s, want %s", tt.h, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestConflictRetryAfter(t *testing.T) {
+	if d := ConflictRetryAfter("upload conflict: assembly still in progress (HTTP 409)"); d != 0 {
+		t.Fatalf("no retry-after marker must yield 0, got %s", d)
+	}
+	if d := ConflictRetryAfter("upload conflict: assembly still in progress (HTTP 409); retry-after=30s"); d != 30*time.Second {
+		t.Fatalf("retry-after=30s must yield 30s, got %s", d)
+	}
+}
+
+func TestUploadConflict409(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("x-rh-insights-request-id", "req-409")
+		w.Header().Set("Retry-After", "30")
+		w.WriteHeader(http.StatusConflict)
+	}))
+	defer ts.Close()
+
+	payload := filepath.Join(t.TempDir(), "test-payload.tar.gz")
+	if err := os.WriteFile(payload, []byte("fake tar.gz payload"), 0644); err != nil {
+		t.Fatalf("failed to write fixture: %v", err)
+	}
+	auth := &AuthConfig{Authentication: metricscfgv1beta1.Token, ValidateCert: true}
+	body, contentType, contentLength, err := GetMultiPartBodyAndHeaders(payload)
+	if err != nil {
+		t.Fatalf("failed to build multipart body: %v", err)
+	}
+	status, _, requestID, err := Upload(auth, contentType, "POST", ts.URL, body, contentLength, packaging.FileInfoManifest{}, "test-payload.tar.gz", time.Second)
+	var conflict *UploadConflictError
+	if err == nil || !errors.As(err, &conflict) {
+		t.Fatalf("expected UploadConflictError, got: %v", err)
+	}
+	if !strings.Contains(err.Error(), "assembly still in progress") {
+		t.Fatalf("expected in-progress message, got: %v", err)
+	}
+	if conflict.RetryAfter != 30*time.Second {
+		t.Fatalf("RetryAfter = %s, want 30s", conflict.RetryAfter)
+	}
+	if status != "409 Conflict" {
+		t.Fatalf("status = %q, want 409 Conflict", status)
+	}
+	if requestID != "req-409" {
+		t.Fatalf("request ID = %q, want req-409", requestID)
+	}
+}
+
+func TestUploadHeaderTimeout(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		time.Sleep(3 * time.Second)
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer ts.Close()
+
+	payload := filepath.Join(t.TempDir(), "test-payload.tar.gz")
+	if err := os.WriteFile(payload, []byte("fake tar.gz payload"), 0644); err != nil {
+		t.Fatalf("failed to write fixture: %v", err)
+	}
+	auth := &AuthConfig{Authentication: metricscfgv1beta1.Token, ValidateCert: true}
+	body, contentType, contentLength, err := GetMultiPartBodyAndHeaders(payload)
+	if err != nil {
+		t.Fatalf("failed to build multipart body: %v", err)
+	}
+	_, _, _, err = Upload(auth, contentType, "POST", ts.URL, body, contentLength, packaging.FileInfoManifest{}, "test-payload.tar.gz", time.Second)
+	if err == nil || !strings.Contains(err.Error(), "timeout awaiting response headers") {
+		t.Fatalf("expected header wait timeout, got: %v", err)
 	}
 }
 

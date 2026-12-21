@@ -652,10 +652,19 @@ func packageFiles(p *packaging.FilePackager, cr *metricscfgv1beta1.MetricsConfig
 	}
 }
 
+// uploadCooldownDuration is how long to wait after an unsuccessful POST.
+// A 409 Retry-After, when present and valid, is preferred; otherwise 5 minutes.
+func uploadCooldownDuration(cr *metricscfgv1beta1.MetricsConfig) time.Duration {
+	if d := crhchttp.ConflictRetryAfter(cr.Status.Upload.UploadError); d > 0 {
+		return d
+	}
+	return uploadRetryCooldown
+}
+
 // uploadInCooldown reports whether the last report POST was unsuccessful and
-// finished less than uploadRetryCooldown ago. Status-triggered reconciles,
-// CR edits, and RequeueAfter must all honor this so a failed attempt cannot
-// immediately POST the same archive again.
+// finished less than the cooldown ago. Status-triggered reconciles, CR edits,
+// and RequeueAfter must all honor this so a failed attempt cannot immediately
+// POST the same archive again.
 func uploadInCooldown(cr *metricscfgv1beta1.MetricsConfig) bool {
 	lastAttempt := cr.Status.Upload.LastUploadAttemptTime
 	if lastAttempt.IsZero() {
@@ -667,13 +676,13 @@ func uploadInCooldown(cr *metricscfgv1beta1.MetricsConfig) bool {
 		return false
 	}
 	elapsed := now().Sub(lastAttempt.UTC())
-	return elapsed < uploadRetryCooldown
+	return elapsed < uploadCooldownDuration(cr)
 }
 
 func logUploadCooldown(log gologr.Logger, cr *metricscfgv1beta1.MetricsConfig) {
-	log.Info("skipping upload: last unsuccessful POST is still within the 5-minute cooldown; keeping archive",
+	log.Info("skipping upload: last unsuccessful POST is still within the cooldown; keeping archive",
 		"last_upload_attempt_time", cr.Status.Upload.LastUploadAttemptTime.Time,
-		"cooldown", uploadRetryCooldown.String())
+		"cooldown", uploadCooldownDuration(cr).String())
 }
 
 func filesToUpload(cr *metricscfgv1beta1.MetricsConfig, dirCfg *dirconfig.DirectoryConfig) ([]string, error) {
@@ -715,6 +724,7 @@ func (r *MetricsConfigReconciler) uploadFiles(authConfig *crhchttp.AuthConfig, c
 	log.Info("files ready for upload: " + strings.Join(uploadFiles, ", "))
 	log.Info(fmt.Sprintf("pausing for %d seconds before uploading", *cr.Status.Upload.UploadWait))
 	time.Sleep(time.Duration(*cr.Status.Upload.UploadWait) * time.Second)
+	// timeout is the Ingress 202 wait after the archive is fully sent.
 	timeout := time.Duration(*cr.Status.Upload.UploadTimeout) * time.Second
 	for _, file := range uploadFiles {
 		if !strings.Contains(file, "tar.gz") {
@@ -744,7 +754,16 @@ func (r *MetricsConfigReconciler) uploadFiles(authConfig *crhchttp.AuthConfig, c
 		cr.Status.Upload.LastPayloadRequestID = requestID
 		cr.Status.Upload.UploadError = ""
 		if err != nil {
-			log.Error(err, "upload failed")
+			var conflict *crhchttp.UploadConflictError
+			if errors.As(err, &conflict) {
+				log.Info("upload conflict: assembly still in progress; keeping archive",
+					"status", uploadStatus,
+					"x-rh-insights-request-id", requestID,
+					"retry_after", conflict.RetryAfter.String(),
+				)
+			} else {
+				log.Error(err, "upload failed")
+			}
 			cr.Status.Upload.UploadError = err.Error()
 			return nil
 		}
