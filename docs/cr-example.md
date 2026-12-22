@@ -11,12 +11,18 @@ spec:
   validate_cert: bool # default=true, represent if the Ingress endpoint must be certificate validated
   authentication:
     type: choice (service-account, token) # default=token
-    secret_name: string # secret which contains client_id/client_secret for service-account auth
+    secret_name: string # Secret with client_id/client_secret for service-account auth or token for a custom HTTPS api_url
   packaging:
     max_size: int # default=100, max size in Megabytes for packaged files
   prometheus_config:
     service_address: string # default=https://thanos-querier.openshift-monitoring.svc:9091, route to thanos-querier
-    skip_tls_verification: bool # deprecated and ignored: TLS verification for prometheus queries is always done
+    skip_tls_verification: bool # deprecated and ignored: Thanos always verifies TLS
+  openstack_prometheus_configs: # optional; no bearer token is sent to these endpoints
+    - cloud_id: string # stable, unique integration source_ref, different from the OpenShift cluster ID
+      service_address: string # HTTPS URL of the cloud's in-cluster telemetry Prometheus
+      skip_tls_verification: bool # default=false; prefer supplying a CA via ca_secret_ref
+      source_name: string # required to create an integration
+      create_source: bool # default=false; verify only
   source:
     sources_path: string # default=/api/sources/v1.0/, path to sources API
     name: string # name of source in console.redhat.com

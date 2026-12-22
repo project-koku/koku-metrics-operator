@@ -361,9 +361,20 @@ func TestMoveFiles(t *testing.T) {
 	for _, tt := range moveFilesTests {
 		// using tt.name from the case to use it as the `t.Run` test name
 		t.Run(tt.name, func(t *testing.T) {
-			testPackager.DirCfg = genDirCfg(t, tt.dirName)
+			// Moving reports consumes the inputs. Keep shared TestMain fixtures intact.
+			testPackager.DirCfg = genDirCfg(t, t.TempDir())
+			for _, report := range tt.want {
+				src := filepath.Join(tt.dirName, "data", report.Name())
+				if _, err := Copy(0644, src, filepath.Join(testPackager.DirCfg.Reports.Path, report.Name())); err != nil {
+					t.Fatal(err)
+				}
+			}
 			testPackager.uid = tt.fileUUID
-			got, err := testPackager.moveOrCopyFiles(cr)
+			groups, err := testPackager.moveOrCopyFiles(cr)
+			var got []os.FileInfo
+			if group := groups[""]; group != nil {
+				got = group.files
+			}
 			if tt.want == nil && got != nil {
 				t.Errorf("Expected moved files to be nil")
 			} else if tt.want != nil && got == nil {
@@ -375,7 +386,7 @@ func TestMoveFiles(t *testing.T) {
 						t.Errorf("Expected %s to be in the name but got %s", tt.fileUUID, file.Name())
 					}
 					// check that the file exists in the staging directory
-					if _, err := os.Stat(filepath.Join(filepath.Join(tt.dirName, "staging"), file.Name())); os.IsNotExist(err) {
+					if _, err := os.Stat(filepath.Join(testPackager.DirCfg.Staging.Path, file.Name())); os.IsNotExist(err) {
 						t.Errorf("File does not exist in the staging directory")
 					}
 				}
