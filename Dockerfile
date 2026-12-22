@@ -1,4 +1,4 @@
-FROM registry.redhat.io/ubi9/go-toolset:1.27.4-1797222830 AS builder
+FROM registry.redhat.io/ubi9/go-toolset:1.27.5-1797856472 AS builder
 
 ARG TARGETOS
 ARG TARGETARCH
