@@ -34,7 +34,7 @@ RUN dnf install -y --nodocs crypto-policies-scripts && \
     update-crypto-policies --set DEFAULT:PQ && \
     dnf clean all && rm -rf /var/cache/*
 
-FROM registry.redhat.io/ubi9/ubi-micro:9.9-1796881716 AS target-base
+FROM registry.redhat.io/ubi9/ubi-micro:9.9-1797409667 AS target-base
 
 # Prepare a ubi micro base with openssl and its dependencies.
 FROM registry.redhat.io/ubi9/ubi:9.9-1797238858 AS ubi-micro-build
@@ -43,7 +43,7 @@ RUN rpm --root /mnt/rootfs --import /etc/pki/rpm-gpg/RPM-GPG-KEY-redhat-release
 RUN yum install --installroot /mnt/rootfs --releasever 9 --setopt install_weak_deps=false --setopt reposdir=/etc/yum.repos.d --nodocs -y coreutils-single glibc-minimal-langpack openssl; yum clean all
 RUN rm -rf /mnt/rootfs/var/cache/*
 
-FROM registry.redhat.io/ubi9/ubi-micro:9.9-1796881716 AS ubi9-micro
+FROM registry.redhat.io/ubi9/ubi-micro:9.9-1797409667 AS ubi9-micro
 COPY --from=ubi-micro-build /mnt/rootfs/ /
 COPY --from=pqc /etc/crypto-policies/ /etc/crypto-policies/
 RUN test "$(tr -d '\n' </etc/crypto-policies/state/current)" = "DEFAULT:PQ"
