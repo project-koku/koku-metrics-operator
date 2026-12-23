@@ -9,18 +9,27 @@ import (
 	"archive/tar"
 	"compress/gzip"
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	k8sErrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8sruntime "k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	metricscfgv1beta1 "github.com/project-koku/koku-metrics-operator/api/v1beta1"
 	"github.com/project-koku/koku-metrics-operator/internal/crhchttp"
@@ -395,6 +404,53 @@ func TestUploadFilesRetryCooldown(t *testing.T) {
 	})
 }
 
+// TestUploadFilesStopsBatchOnNonAcceptedResponse proves a 2xx response other
+// than 202 stops the batch, keeps every archive, and records a failure. At
+// base, a 200 kept the first archive while the batch continued, and a later
+// 202 stamped a success that then delayed the retry by the whole upload cycle.
+func TestUploadFilesStopsBatchOnNonAcceptedResponse(t *testing.T) {
+	var hits atomic.Int32
+	api := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		hits.Add(1)
+		_, _ = io.Copy(io.Discard, req.Body)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer api.Close()
+
+	cr, dirCfg, first, firstPath := newUploadCR(t, api.URL, 0)
+	second := "payload-2.tar.gz"
+	secondPath := filepath.Join(dirCfg.Upload.Path, second)
+	writeTestPayload(t, secondPath)
+
+	r := &MetricsConfigReconciler{}
+	if err := r.uploadFiles(&crhchttp.AuthConfig{Authentication: metricscfgv1beta1.ServiceAccount}, cr, dirCfg, &packaging.FilePackager{DirCfg: dirCfg}, []string{first, second}); err != nil {
+		t.Fatal(err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("a non-202 response must stop the batch, got %d POSTs", hits.Load())
+	}
+	for name, path := range map[string]string{first: firstPath, second: secondPath} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("a non-202 response must keep %s for retry: %v", name, err)
+		}
+	}
+	if !strings.Contains(cr.Status.Upload.UploadError, "unexpected upload status") {
+		t.Fatalf("a non-202 response must be recorded as an upload error, got %+v", cr.Status.Upload)
+	}
+	if cr.Status.Upload.LastPayloadName != first {
+		t.Fatalf("the failed archive must be recorded, got %q", cr.Status.Upload.LastPayloadName)
+	}
+	if cr.Status.Upload.LastUploadAttemptTime.IsZero() {
+		t.Fatal("a non-202 response must stamp last_upload_attempt_time")
+	}
+	if !cr.Status.Upload.LastSuccessfulUploadTime.IsZero() {
+		t.Fatal("a non-202 response must not stamp last_successful_upload_time")
+	}
+	if !uploadInCooldown(cr) {
+		t.Fatal("a non-202 response must start the cooldown")
+	}
+}
+
 func TestFilesToUploadHonorsCooldown(t *testing.T) {
 	dirCfg := &dirconfig.DirectoryConfig{}
 	dirCfg.Upload.Path = t.TempDir()
@@ -419,6 +475,144 @@ func TestFilesToUploadHonorsCooldown(t *testing.T) {
 	}
 	if len(files) != 1 {
 		t.Fatalf("filesToUpload must return the archive after 5 minutes, got %v", files)
+	}
+}
+
+// conflictClient stands in for the API server for updateStatusWithRetry. It
+// keeps the persisted object, rejects writes that carry a stale
+// resourceVersion with a conflict error, and serves reads from the current
+// state. Writes replace only the status, so metadata and spec changes made
+// by others survive, as with a real status subresource.
+type conflictClient struct {
+	client.Client
+	server   *metricscfgv1beta1.MetricsConfig
+	updates  int
+	conflict error
+}
+
+func (c *conflictClient) Get(_ context.Context, key client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
+	if key.Name != c.server.Name || key.Namespace != c.server.Namespace {
+		return k8sErrors.NewNotFound(schema.GroupResource{Group: metricscfgv1beta1.GroupVersion.Group, Resource: "metricsconfigs"}, key.Name)
+	}
+	copied := c.server.DeepCopy()
+	*(obj.(*metricscfgv1beta1.MetricsConfig)) = *copied
+	return nil
+}
+
+func (c *conflictClient) Status() client.SubResourceWriter { return conflictStatusWriter{c} }
+
+type conflictStatusWriter struct{ c *conflictClient }
+
+func (w conflictStatusWriter) Update(_ context.Context, obj client.Object, _ ...client.SubResourceUpdateOption) error {
+	in, ok := obj.(*metricscfgv1beta1.MetricsConfig)
+	if !ok {
+		return fmt.Errorf("unexpected object type %T", obj)
+	}
+	if in.ResourceVersion != w.c.server.ResourceVersion {
+		return k8sErrors.NewConflict(
+			schema.GroupResource{Group: metricscfgv1beta1.GroupVersion.Group, Resource: "metricsconfigs"},
+			in.Name, w.c.conflict)
+	}
+	w.c.updates++
+	copied := in.DeepCopy()
+	copied.ResourceVersion = strconv.Itoa(w.c.updates + 1)
+	// a status subresource write only replaces status
+	copied.ObjectMeta = *w.c.server.ObjectMeta.DeepCopy()
+	copied.Spec = *w.c.server.Spec.DeepCopy()
+	w.c.server = copied
+	return nil
+}
+
+func (w conflictStatusWriter) Create(context.Context, client.Object, client.Object, ...client.SubResourceCreateOption) error {
+	return errors.New("not implemented")
+}
+
+func (w conflictStatusWriter) Patch(context.Context, client.Object, client.Patch, ...client.SubResourcePatchOption) error {
+	return errors.New("not implemented")
+}
+
+func (w conflictStatusWriter) Apply(context.Context, k8sruntime.ApplyConfiguration, ...client.SubResourceApplyOption) error {
+	return errors.New("not implemented")
+}
+
+// TestUpdateStatusWithRetryPreservesCooldownOnConflict is the regression test
+// for the duplicate-upload race: a CR edit that lands while a report POST is
+// pending makes the reconciler's stale status write fail with a conflict. If
+// that write is not retried, the failed attempt is never persisted, and the
+// next reconcile sees no cooldown and POSTs the same archive again.
+func TestUpdateStatusWithRetryPreservesCooldownOnConflict(t *testing.T) {
+	var hits atomic.Int32
+	api := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		hits.Add(1)
+		_, _ = io.Copy(io.Discard, req.Body)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer api.Close()
+
+	cr, dirCfg, file, _ := newUploadCR(t, api.URL, 0)
+	cr.Name = "conflict-test"
+	cr.Namespace = "test-ns"
+	cr.ResourceVersion = "1"
+
+	fake := &conflictClient{
+		server:   cr.DeepCopy(),
+		conflict: errors.New("the object has been modified; please apply your changes to the latest version and try again"),
+	}
+	r := &MetricsConfigReconciler{Client: fake}
+
+	// the copy the reconciler fetched before the POST; the failed attempt is
+	// stamped here in memory only
+	work := cr.DeepCopy()
+	auth := &crhchttp.AuthConfig{Authentication: metricscfgv1beta1.ServiceAccount}
+	packager := &packaging.FilePackager{DirCfg: dirCfg}
+	if err := r.uploadFiles(auth, work, dirCfg, packager, []string{file}); err != nil {
+		t.Fatal(err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("expected 1 POST, got %d", hits.Load())
+	}
+	if work.Status.Upload.LastUploadAttemptTime.IsZero() {
+		t.Fatal("failed POST must stamp last_upload_attempt_time")
+	}
+
+	// a user edits the CR while the POST was in flight: the reconciler's
+	// resourceVersion is now stale and its status write must conflict
+	fake.server.ResourceVersion = "2"
+	fake.server.Annotations = map[string]string{"edited": "true"}
+
+	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: cr.Name, Namespace: cr.Namespace}}
+	if err := r.updateStatusWithRetry(context.Background(), req, work); err != nil {
+		t.Fatalf("status write must succeed after retrying the conflict: %v", err)
+	}
+
+	// a fresh read must show the concurrent edit and the failed attempt
+	persisted := &metricscfgv1beta1.MetricsConfig{}
+	if err := fake.Get(context.Background(), req.NamespacedName, persisted); err != nil {
+		t.Fatal(err)
+	}
+	if persisted.Annotations["edited"] != "true" {
+		t.Fatal("the concurrent CR edit must be preserved")
+	}
+	if persisted.Status.Upload.LastUploadAttemptTime.IsZero() {
+		t.Fatal("the failed attempt must be persisted so the cooldown survives the conflict")
+	}
+	if !uploadInCooldown(persisted) {
+		t.Fatal("a fresh read must honor the cooldown")
+	}
+
+	// the next reconcile must not POST the same archive again
+	files, err := filesToUpload(persisted, dirCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if files != nil {
+		t.Fatalf("the cooldown must block a new upload of %v", files)
+	}
+	if err := r.uploadFiles(auth, persisted, dirCfg, packager, []string{file}); err != nil {
+		t.Fatal(err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("a conflicting status write must not lead to a duplicate POST, got %d POSTs", hits.Load())
 	}
 }
 

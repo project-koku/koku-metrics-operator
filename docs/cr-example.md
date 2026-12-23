@@ -59,3 +59,15 @@ spec:
 ```
 
 Check `status.upload.upload_timeout` for the effective value. The timer covers sending one archive and reading the response. If it expires after Koku has staged the archive, the operator retains the file and records `status.upload.last_upload_attempt_time`. The same archive is not posted again until 5 minutes have elapsed since that attempt, even if a status update retriggers reconcile immediately. The setting leaves the pre-upload wait, upload schedule, Prometheus queries, Sources requests and authentication unchanged.
+
+## Upgrading from an earlier operator version
+
+The 180-second default only applies when `spec.upload.upload_timeout` is absent from the CR. A `CostManagementMetricsConfig` created under an earlier operator stores its previous value (30) in `spec.upload.upload_timeout`, and the operator keeps honoring any stored positive value after the upgrade. A CR created after the upgrade, or after the stored field is cleared, gets the new default.
+
+After upgrading the operator and its CRD, check the effective timeout on each reporting cluster:
+
+```
+kubectl get costmanagementmetricsconfig <name> -o jsonpath='{.status.upload.upload_timeout}'
+```
+
+If the value is still `30` and that is not an intentional override, either remove the field from `spec.upload` to adopt the new default of 180, or set it explicitly — for on-premises clusters, to the value recommended for the receiving KSO profile above. An explicit value takes precedence over the default, so deliberate overrides survive the upgrade unchanged.

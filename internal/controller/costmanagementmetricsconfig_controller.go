@@ -26,6 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/util/retry"
 	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -1058,7 +1059,7 @@ func (r *MetricsConfigReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	}
 	cr.Status.Packaging.PackagedFiles = uploadFiles
 
-	if err := r.Status().Update(ctx, cr); err != nil {
+	if err := r.updateStatusWithRetry(ctx, req, cr); err != nil {
 		log.Info("failed to update MetricsConfig status", "error", err)
 		result = ctrl.Result{}
 		errorSlice = append(errorSlice, err)
@@ -1085,6 +1086,56 @@ func (r *MetricsConfigReconciler) updateStatusAndLogError(ctx context.Context, c
 	if err := r.Status().Update(ctx, cr); err != nil {
 		log.Info("failed to update MetricsConfig status", "error", err)
 	}
+}
+
+// updateStatusWithRetry persists the status computed by this reconcile,
+// retrying on conflict so that the upload outcome (in particular
+// last_upload_attempt_time) survives a concurrent CR edit. Without the
+// retry, a CR edit that lands while a report POST is in flight makes the
+// stale status write fail, and the next reconcile would see no recent
+// attempt and POST the same archive again within the cooldown.
+//
+// The report POST happened before this call and is never repeated here: the
+// retry only rewrites status. On each attempt the CR is re-read to pick up
+// the current resourceVersion and any concurrent spec changes, and the
+// status computed by this reconcile is reapplied onto the fresh object. An
+// upload attempt that is newer than ours (recorded by another writer
+// between our POST and this write) is never overwritten.
+func (r *MetricsConfigReconciler) updateStatusWithRetry(ctx context.Context, req ctrl.Request, cr *metricscfgv1beta1.MetricsConfig) error {
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		err := r.Status().Update(ctx, cr)
+		if err == nil || !k8sErrors.IsConflict(err) {
+			return err
+		}
+
+		fresh := &metricscfgv1beta1.MetricsConfig{}
+		if getErr := r.Get(ctx, req.NamespacedName, fresh); getErr != nil {
+			return getErr
+		}
+		if fresh.UID != cr.UID {
+			// The CR was deleted and recreated while this reconcile was
+			// running. The computed status belongs to the old instance and
+			// must not overwrite the status of the new one; the new object
+			// gets its own reconcile.
+			log.Info("MetricsConfig was recreated during reconcile; discarding the status update",
+				"staleUID", cr.UID, "currentUID", fresh.UID)
+			return nil
+		}
+
+		// Keep the upload outcome of a newer attempt recorded by another writer.
+		upload := cr.Status.Upload
+		if fresh.Status.Upload.LastUploadAttemptTime.After(upload.LastUploadAttemptTime.Time) {
+			upload = fresh.Status.Upload
+		}
+
+		// Preserve concurrent spec changes: only the status subresource is
+		// replaced by Status().Update. Reapply the whole status computed by
+		// this reconcile, then retry the write with the fresh resourceVersion.
+		fresh.Status = cr.Status
+		fresh.Status.Upload = upload
+		*cr = *fresh
+		return err
+	})
 }
 
 // concatErrs combines all the errors into one error
