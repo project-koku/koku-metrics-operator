@@ -480,7 +480,11 @@ func (p *FilePackager) moveOrCopyFiles(cr *metricscfgv1beta1.MetricsConfig) ([]o
 	return files, nil
 }
 
-func (p *FilePackager) TrimPackages(cr *metricscfgv1beta1.MetricsConfig) error {
+// TrimPackages removes the oldest report groups beyond the configured
+// maximum. Report groups containing a file passed in keepFiles are never
+// removed, so an archive held back by the upload retry cooldown keeps its
+// delivery chance even when the retention cap is exceeded.
+func (p *FilePackager) TrimPackages(cr *metricscfgv1beta1.MetricsConfig, keepFiles ...string) error {
 	log := log.WithName("trimPackages")
 
 	packages, err := p.DirCfg.Upload.GetFiles()
@@ -505,6 +509,13 @@ func (p *FilePackager) TrimPackages(cr *metricscfgv1beta1.MetricsConfig) error {
 
 	log.Info("max report count reached: removing oldest reports")
 
+	keepDatetimes := strset.NewSet()
+	for _, f := range keepFiles {
+		if f != "" {
+			keepDatetimes.Add(strings.Split(f, "-")[0])
+		}
+	}
+
 	datetimes := []string{}
 	for d := range datetimesSet.Range() {
 		datetimes = append(datetimes, d)
@@ -512,7 +523,14 @@ func (p *FilePackager) TrimPackages(cr *metricscfgv1beta1.MetricsConfig) error {
 
 	sort.Strings(datetimes)
 	ind := len(datetimes) - int(cr.Spec.Packaging.MaxReports)
-	filesToExclude := datetimes[0:ind]
+	filesToExclude := []string{}
+	for _, d := range datetimes[0:ind] {
+		if keepDatetimes.Contains(d) {
+			log.Info(fmt.Sprintf("keeping report group pending an upload retry: %s", d))
+			continue
+		}
+		filesToExclude = append(filesToExclude, d)
+	}
 
 	for _, pre := range filesToExclude {
 		for _, file := range packages {
@@ -526,7 +544,8 @@ func (p *FilePackager) TrimPackages(cr *metricscfgv1beta1.MetricsConfig) error {
 		}
 	}
 
-	cr.Status.Packaging.ReportCount = &cr.Spec.Packaging.MaxReports
+	remaining := int64(len(datetimes) - len(filesToExclude))
+	cr.Status.Packaging.ReportCount = &remaining
 	return nil
 }
 
