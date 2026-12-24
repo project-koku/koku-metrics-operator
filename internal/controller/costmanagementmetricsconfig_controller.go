@@ -1046,8 +1046,10 @@ func (r *MetricsConfigReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		log.Info("configuration is for restricted-network cluster")
 	}
 
-	// remove old reports if maximum report count has been exceeded
-	if err := packager.TrimPackages(cr); err != nil {
+	// remove old reports if maximum report count has been exceeded. An
+	// archive held back by the upload retry cooldown is exempt so it cannot
+	// be trimmed before it gets another delivery attempt.
+	if err := packager.TrimPackages(cr, trimExemptFiles(cr)...); err != nil {
 		result = ctrl.Result{}
 		errorSlice = append(errorSlice, err)
 	}
@@ -1088,6 +1090,17 @@ func (r *MetricsConfigReconciler) updateStatusAndLogError(ctx context.Context, c
 	}
 }
 
+// trimExemptFiles returns the report group that must survive a retention
+// trim: while an unsuccessful POST holds the upload queue for its 5-minute
+// cooldown, the archive awaiting its retry is exempt so trimming cannot
+// delete a deferred report before it gets another delivery attempt.
+func trimExemptFiles(cr *metricscfgv1beta1.MetricsConfig) []string {
+	if uploadInCooldown(cr) && cr.Status.Upload.LastPayloadName != "" {
+		return []string{cr.Status.Upload.LastPayloadName}
+	}
+	return nil
+}
+
 // updateStatusWithRetry persists the status computed by this reconcile,
 // retrying on conflict so that the upload outcome (in particular
 // last_upload_attempt_time) survives a concurrent CR edit. Without the
@@ -1096,11 +1109,14 @@ func (r *MetricsConfigReconciler) updateStatusAndLogError(ctx context.Context, c
 // attempt and POST the same archive again within the cooldown.
 //
 // The report POST happened before this call and is never repeated here: the
-// retry only rewrites status. On each attempt the CR is re-read to pick up
-// the current resourceVersion and any concurrent spec changes, and the
-// status computed by this reconcile is reapplied onto the fresh object. An
-// upload attempt that is newer than ours (recorded by another writer
-// between our POST and this write) is never overwritten.
+// retry only rewrites status. On each attempt the CR is re-read through the
+// uncached API reader (the informer cache may not yet reflect the write that
+// caused the conflict), the status computed by this reconcile is reapplied
+// onto the fresh object, and the write is retried with the fresh
+// resourceVersion. An upload attempt that is newer than ours (recorded by
+// another writer between our POST and this write) is never overwritten. If
+// the concurrent edit changed the spec, cached validation results computed
+// against the old spec are dropped so the next reconcile re-validates.
 func (r *MetricsConfigReconciler) updateStatusWithRetry(ctx context.Context, req ctrl.Request, cr *metricscfgv1beta1.MetricsConfig) error {
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		err := r.Status().Update(ctx, cr)
@@ -1108,8 +1124,14 @@ func (r *MetricsConfigReconciler) updateStatusWithRetry(ctx context.Context, req
 			return err
 		}
 
+		// refresh through the uncached reader: the cached client can still
+		// hold the resourceVersion that just caused the conflict
+		reader := r.apiReader
+		if reader == nil {
+			reader = r
+		}
 		fresh := &metricscfgv1beta1.MetricsConfig{}
-		if getErr := r.Get(ctx, req.NamespacedName, fresh); getErr != nil {
+		if getErr := reader.Get(ctx, req.NamespacedName, fresh); getErr != nil {
 			return getErr
 		}
 		if fresh.UID != cr.UID {
@@ -1133,6 +1155,15 @@ func (r *MetricsConfigReconciler) updateStatusWithRetry(ctx context.Context, req
 		// this reconcile, then retry the write with the fresh resourceVersion.
 		fresh.Status = cr.Status
 		fresh.Status.Upload = upload
+		if !reflect.DeepEqual(fresh.Spec, cr.Spec) {
+			// The status was computed against the old spec, so any cached
+			// validation verdicts — like a source check that ran against the
+			// previous api_url — may no longer apply. Reset the source check
+			// timestamp so the next reconcile re-validates before an upload
+			// can be authorized against the new spec.
+			fresh.Status.Source.LastSourceCheckTime = metav1.Time{}
+			log.Info("MetricsConfig spec changed during reconcile; the source check will run again")
+		}
 		*cr = *fresh
 		return err
 	})

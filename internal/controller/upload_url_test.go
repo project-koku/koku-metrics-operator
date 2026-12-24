@@ -558,7 +558,7 @@ func TestUpdateStatusWithRetryPreservesCooldownOnConflict(t *testing.T) {
 		server:   cr.DeepCopy(),
 		conflict: errors.New("the object has been modified; please apply your changes to the latest version and try again"),
 	}
-	r := &MetricsConfigReconciler{Client: fake}
+	r := &MetricsConfigReconciler{Client: fake, apiReader: fake}
 
 	// the copy the reconciler fetched before the POST; the failed attempt is
 	// stamped here in memory only
@@ -574,11 +574,14 @@ func TestUpdateStatusWithRetryPreservesCooldownOnConflict(t *testing.T) {
 	if work.Status.Upload.LastUploadAttemptTime.IsZero() {
 		t.Fatal("failed POST must stamp last_upload_attempt_time")
 	}
+	// a source check that ran against this reconcile's spec
+	work.Status.Source.LastSourceCheckTime = metav1.Now()
 
 	// a user edits the CR while the POST was in flight: the reconciler's
 	// resourceVersion is now stale and its status write must conflict
 	fake.server.ResourceVersion = "2"
 	fake.server.Annotations = map[string]string{"edited": "true"}
+	fake.server.Spec.APIURL = "https://edited.example.com"
 
 	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: cr.Name, Namespace: cr.Namespace}}
 	if err := r.updateStatusWithRetry(context.Background(), req, work); err != nil {
@@ -599,6 +602,9 @@ func TestUpdateStatusWithRetryPreservesCooldownOnConflict(t *testing.T) {
 	if !uploadInCooldown(persisted) {
 		t.Fatal("a fresh read must honor the cooldown")
 	}
+	if !persisted.Status.Source.LastSourceCheckTime.IsZero() {
+		t.Fatal("the concurrent spec edit must reset the source check timestamp")
+	}
 
 	// the next reconcile must not POST the same archive again
 	files, err := filesToUpload(persisted, dirCfg)
@@ -613,6 +619,60 @@ func TestUpdateStatusWithRetryPreservesCooldownOnConflict(t *testing.T) {
 	}
 	if hits.Load() != 1 {
 		t.Fatalf("a conflicting status write must not lead to a duplicate POST, got %d POSTs", hits.Load())
+	}
+}
+
+// TestUpdateStatusWithRetryKeepsSourceCheckWithoutSpecChange proves the
+// source-check timestamp is only reset when the concurrent edit actually
+// changed the spec; an unrelated edit (metadata only) keeps the verdict.
+func TestUpdateStatusWithRetryKeepsSourceCheckWithoutSpecChange(t *testing.T) {
+	cr := &metricscfgv1beta1.MetricsConfig{}
+	cr.Name = "metadata-only-edit"
+	cr.Namespace = "test-ns"
+	cr.ResourceVersion = "1"
+
+	fake := &conflictClient{
+		server:   cr.DeepCopy(),
+		conflict: errors.New("the object has been modified; please apply your changes to the latest version and try again"),
+	}
+	r := &MetricsConfigReconciler{Client: fake, apiReader: fake}
+
+	work := cr.DeepCopy()
+	sourceCheck := metav1.Now()
+	work.Status.Source.LastSourceCheckTime = sourceCheck
+
+	// concurrent metadata-only edit: the spec is unchanged
+	fake.server.ResourceVersion = "2"
+	fake.server.Annotations = map[string]string{"edited": "true"}
+
+	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: cr.Name, Namespace: cr.Namespace}}
+	if err := r.updateStatusWithRetry(context.Background(), req, work); err != nil {
+		t.Fatalf("status write must succeed after retrying the conflict: %v", err)
+	}
+	persisted := &metricscfgv1beta1.MetricsConfig{}
+	if err := fake.Get(context.Background(), req.NamespacedName, persisted); err != nil {
+		t.Fatal(err)
+	}
+	if !persisted.Status.Source.LastSourceCheckTime.Equal(&sourceCheck) {
+		t.Fatal("a metadata-only edit must keep the source check timestamp")
+	}
+}
+
+func TestTrimExemptFiles(t *testing.T) {
+	cr := &metricscfgv1beta1.MetricsConfig{}
+	if got := trimExemptFiles(cr); got != nil {
+		t.Fatalf("no payload and no cooldown must exempt nothing, got %v", got)
+	}
+
+	cr.Status.Upload.LastPayloadName = "20261223120000-0.tar.gz"
+	if got := trimExemptFiles(cr); got != nil {
+		t.Fatalf("without a cooldown nothing must be exempt, got %v", got)
+	}
+
+	cr.Status.Upload.LastUploadAttemptTime = metav1.Now()
+	got := trimExemptFiles(cr)
+	if len(got) != 1 || got[0] != cr.Status.Upload.LastPayloadName {
+		t.Fatalf("during cooldown the pending archive must be exempt, got %v", got)
 	}
 }
 
