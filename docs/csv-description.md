@@ -208,9 +208,12 @@ If these assumptions are not met, the operator will not deploy correctly. In the
   * `upload`:
     * `upload_cycle: 360` -> The time in minutes between payload uploads. The default is 360 (6 hours), minimum is 60 (1 hour).
     * `upload_toggle: true` -> Toggle to turn upload on or off -> true means upload, false means do not upload (false == air-gapped mode). The default is `true`.
-    * `upload_timeout: 30` -> Time limit for sending one report and reading the response. The default is 30 seconds. Valid values are 1 to 1200 whole seconds. Check `status.upload.upload_timeout` for the effective value.
-      * For on-premises deployments, use 180 for small and medium profiles or 600 for large and xlarge. If you override the Koku Service Operator (KSO) upload route timeout, round it up to whole seconds and use at least that value.
+    * `upload_timeout: 180` -> Time to wait for the Ingress 202 after the archive has been fully sent. The default is 180 seconds. Valid values are 1 to 1200 whole seconds. Check `status.upload.upload_timeout` for the effective header-wait value. Send time is not counted against this budget.
+      * A TCP write that makes no progress fails after 60 seconds. The whole POST is still capped at 1200 seconds.
+      * SaaS deployments can leave the default.
+      * For on-premises deployments, align with Koku Service Operator (KSO) `spec.auth.envoy.ingressTimeout`: 180 for small and medium profiles or 600 for large and xlarge. Those Envoy/HAProxy clocks still include the body. If you override the KSO upload route timeout, round it up to whole seconds and use at least that value.
       * Keep `upload_timeout` at or below the OpenShift Route (HAProxy) timeout. To raise the Route timeout, set `spec.gatewayRoute.annotations["haproxy.router.openshift.io/timeout"]` on the receiving cluster's `CostManagementServiceConfig`. KSO can overwrite direct edits to the Route.
+      * After an unsuccessful POST (timeout, HTTP 409 assembly in progress, transport error, or a response other than 202), the operator waits 5 minutes before posting that archive again. If a 409 includes `Retry-After`, that wait is used instead. This cooldown is independent of `upload_cycle` and `upload_wait`.
     * `upload_wait` -> The amount of time (in seconds) to pause before uploading a payload. The default is a random number between 0 and 35. This is used to decrease service load, but may be set to `0` if desired.
   * `volume_claim_template` -> see the "Storage configuration prerequisite" section above.
 
