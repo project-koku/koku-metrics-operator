@@ -28,7 +28,8 @@ const (
 	DefaultUploadToggle bool = UploadOn
 
 	// DefaultUploadTimeout is the per-report HTTP timeout in seconds.
-	DefaultUploadTimeout int64 = 30
+	// Matches the KSO small/medium Envoy + HAProxy ingress timeout.
+	DefaultUploadTimeout int64 = 180
 
 	// MaxUploadTimeout bounds a stalled request to twice the largest KSO profile timeout.
 	MaxUploadTimeout int64 = 1200

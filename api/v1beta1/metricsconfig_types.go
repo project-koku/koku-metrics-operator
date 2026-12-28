@@ -145,12 +145,14 @@ type UploadSpec struct {
 	IngressAPIPath string `json:"ingress_path"`
 
 	// UploadTimeout is the time limit in seconds for each report upload, including
-	// sending the archive and reading the response. The default is 30 seconds.
-	// The maximum is 1200 seconds (20 minutes).
+	// sending the archive and reading the response. The default is 180 seconds.
+	// The maximum is 1200 seconds (20 minutes). SaaS can leave the default.
+	// On-premises deployments should align with KSO spec.auth.envoy.ingressTimeout
+	// (180 small/medium, 600 large/xlarge) and must not exceed the OpenShift Route timeout.
 	// +optional
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=1200
-	// +kubebuilder:default=30
+	// +kubebuilder:default=180
 	UploadTimeout *int64 `json:"upload_timeout,omitempty"`
 
 	// UploadWait is a field of CostManagementMetricsConfig to represent the time to wait before sending an upload.
@@ -375,6 +377,12 @@ type UploadStatus struct {
 	// LastSuccessfulUploadTime is a field of CostManagementMetricsConfig that shows the time of the last successful upload.
 	// +nullable
 	LastSuccessfulUploadTime metav1.Time `json:"last_successful_upload_time,omitempty"`
+
+	// LastUploadAttemptTime is the time the last report upload POST finished, whether it
+	// succeeded or failed. An unsuccessful attempt starts a 5-minute cooldown before
+	// that archive is posted again.
+	// +nullable
+	LastUploadAttemptTime metav1.Time `json:"last_upload_attempt_time,omitempty"`
 
 	// ValidateCert is a field of CostManagementMetricsConfig to represent if the Ingress endpoint must be certificate validated.
 	ValidateCert *bool `json:"validate_cert,omitempty"`

@@ -7,6 +7,7 @@ package crhchttp
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -266,6 +267,38 @@ func TestUpload(t *testing.T) {
 	}
 	if int64(len(gotBody)) != contentLength {
 		t.Errorf("expected framed body length %d, got %d", contentLength, len(gotBody))
+	}
+}
+
+// TestUploadRejectsNonAcceptedResponse proves that only a 202 counts as a
+// successful report upload. Other 2xx codes must surface as errors so the
+// controller keeps the archive and starts the retry cooldown.
+func TestUploadRejectsNonAcceptedResponse(t *testing.T) {
+	payload := filepath.Join(t.TempDir(), "test-payload.tar.gz")
+	if err := os.WriteFile(payload, []byte("fake tar.gz payload"), 0644); err != nil {
+		t.Fatalf("failed to write fixture: %v", err)
+	}
+	for _, code := range []int{http.StatusOK, http.StatusCreated, http.StatusNoContent} {
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.WriteHeader(code)
+		}))
+
+		auth := &AuthConfig{Authentication: metricscfgv1beta1.Token, BearerTokenString: "token"}
+		body, contentType, contentLength, err := GetMultiPartBodyAndHeaders(payload)
+		if err != nil {
+			t.Fatalf("failed to build multipart body: %v", err)
+		}
+		status, _, _, err := Upload(auth, contentType, "POST", ts.URL, body, contentLength, packaging.FileInfoManifest{}, "test-payload.tar.gz", 180*time.Second)
+		ts.Close()
+		if err == nil {
+			t.Errorf("status %d must fail the upload", code)
+		} else if !strings.Contains(err.Error(), "unexpected upload status") {
+			t.Errorf("status %d: expected an unexpected upload status error, got %v", code, err)
+		}
+		if !strings.Contains(status, fmt.Sprint(code)) {
+			t.Errorf("status %d: expected the response status to be reported, got %q", code, status)
+		}
 	}
 }
 

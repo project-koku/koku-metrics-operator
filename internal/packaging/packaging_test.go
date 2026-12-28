@@ -1098,3 +1098,46 @@ func TestTrimPackages(t *testing.T) {
 		})
 	}
 }
+
+func TestTrimPackagesKeepsPendingGroup(t *testing.T) {
+	tmpDir := getTempDir(t, 0777, "./test_files", "tmp-*")
+	defer os.RemoveAll(tmpDir)
+
+	files := []string{
+		"20261223120000-0.tar.gz",
+		"20261223130000-0.tar.gz",
+		"20261223140000-0.tar.gz",
+	}
+	for _, f := range files {
+		if err := os.WriteFile(filepath.Join(tmpDir, f), []byte("payload"), 0644); err != nil {
+			t.Fatalf("failed to create fixture: %v", err)
+		}
+	}
+
+	cr := &metricscfgv1beta1.MetricsConfig{}
+	cr.Spec.Packaging.MaxReports = 1
+	dirCfg := &dirconfig.DirectoryConfig{
+		Upload: dirconfig.Directory{Path: tmpDir},
+	}
+	testPackager := FilePackager{
+		DirCfg: dirCfg,
+	}
+
+	// the oldest group is the archive awaiting its upload retry
+	if err := testPackager.TrimPackages(cr, files[0]); err != nil {
+		t.Fatalf("did not expect error but got: %v", err)
+	}
+
+	remaining, err := dirCfg.Upload.GetFiles()
+	if err != nil {
+		t.Fatalf("failed to read upload path: %v", err)
+	}
+	// the pending group and the newest report survive; only the middle group is trimmed
+	expected := []string{files[0], files[2]}
+	if !reflect.DeepEqual(remaining, expected) {
+		t.Fatalf("expected %v to survive the trim, got %v", expected, remaining)
+	}
+	if cr.Status.Packaging.ReportCount == nil || *cr.Status.Packaging.ReportCount != 2 {
+		t.Fatalf("expected the report count to reflect the kept group, got %v", cr.Status.Packaging.ReportCount)
+	}
+}

@@ -235,6 +235,13 @@ func Upload(authConfig *AuthConfig, contentType, method, uri string, body io.Rea
 	uploadTime := metav1.Now()
 
 	resBody, err := ProcessResponse(resp)
+	if err == nil && resp.StatusCode != http.StatusAccepted {
+		// Ingress answers 202 once the payload is accepted for staging.
+		// Any other 2xx code (for example a 200 from an intermediary) means
+		// the payload was not accepted, so the caller must keep the archive
+		// and treat the attempt as a failure.
+		err = fmt.Errorf("unexpected upload status: %s", uploadStatus)
+	}
 	log.Info("\n\n" + delimeter +
 		"\nmethod: " + resp.Request.Method +
 		"\nstatus: " + fmt.Sprint(resp.StatusCode) +

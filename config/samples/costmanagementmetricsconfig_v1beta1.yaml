@@ -19,5 +19,5 @@ spec:
     create_source: false
   upload:
     upload_cycle: 360
-    upload_timeout: 30
+    upload_timeout: 180
     upload_toggle: true

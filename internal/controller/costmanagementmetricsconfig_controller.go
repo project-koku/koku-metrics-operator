@@ -26,6 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/util/retry"
 	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -44,7 +45,18 @@ import (
 	"github.com/project-koku/koku-metrics-operator/internal/storage"
 )
 
-const HOURS_IN_DAY int = 23 // first hour is 0: 0 -> 23 == 24 hrs
+const (
+	HOURS_IN_DAY int = 23 // first hour is 0: 0 -> 23 == 24 hrs
+
+	// reconcileRequeue is the idle heartbeat returned by Reconcile. It also
+	// defines the cooldown after an unsuccessful report POST so a status
+	// write cannot immediately retry the same archive.
+	reconcileRequeue = time.Minute * 5
+
+	// uploadRetryCooldown is how long to wait after a failed POST before
+	// posting that archive again. Independent of upload_cycle and upload_wait.
+	uploadRetryCooldown = reconcileRequeue
+)
 
 var (
 	GitCommit string
@@ -641,8 +653,36 @@ func packageFiles(p *packaging.FilePackager, cr *metricscfgv1beta1.MetricsConfig
 	}
 }
 
+// uploadInCooldown reports whether the last report POST was unsuccessful and
+// finished less than uploadRetryCooldown ago. Status-triggered reconciles,
+// CR edits, and RequeueAfter must all honor this so a failed attempt cannot
+// immediately POST the same archive again.
+func uploadInCooldown(cr *metricscfgv1beta1.MetricsConfig) bool {
+	lastAttempt := cr.Status.Upload.LastUploadAttemptTime
+	if lastAttempt.IsZero() {
+		return false
+	}
+	lastSuccess := cr.Status.Upload.LastSuccessfulUploadTime
+	// A successful 202 stamps both times with the same value, so Before is false.
+	if !lastSuccess.IsZero() && !lastSuccess.Before(&lastAttempt) {
+		return false
+	}
+	elapsed := now().Sub(lastAttempt.UTC())
+	return elapsed < uploadRetryCooldown
+}
+
+func logUploadCooldown(log gologr.Logger, cr *metricscfgv1beta1.MetricsConfig) {
+	log.Info("skipping upload: last unsuccessful POST is still within the 5-minute cooldown; keeping archive",
+		"last_upload_attempt_time", cr.Status.Upload.LastUploadAttemptTime.Time,
+		"cooldown", uploadRetryCooldown.String())
+}
+
 func filesToUpload(cr *metricscfgv1beta1.MetricsConfig, dirCfg *dirconfig.DirectoryConfig) ([]string, error) {
 	if !checkCycle(log, *cr.Status.Upload.UploadCycle, cr.Status.Upload.LastSuccessfulUploadTime, "upload") {
+		return nil, nil
+	}
+	if uploadInCooldown(cr) {
+		logUploadCooldown(log.WithName("filesToUpload"), cr)
 		return nil, nil
 	}
 	uploadFiles, err := dirCfg.Upload.GetFiles()
@@ -668,6 +708,11 @@ func (r *MetricsConfigReconciler) uploadFiles(authConfig *crhchttp.AuthConfig, c
 		return nil
 	}
 
+	if uploadInCooldown(cr) {
+		logUploadCooldown(log, cr)
+		return nil
+	}
+
 	log.Info("files ready for upload: " + strings.Join(uploadFiles, ", "))
 	log.Info(fmt.Sprintf("pausing for %d seconds before uploading", *cr.Status.Upload.UploadWait))
 	time.Sleep(time.Duration(*cr.Status.Upload.UploadWait) * time.Second)
@@ -690,7 +735,9 @@ func (r *MetricsConfigReconciler) uploadFiles(authConfig *crhchttp.AuthConfig, c
 			log.Error(err, "failed to set multipart body and headers")
 			return err
 		}
-		uploadStatus, uploadTime, requestID, err := crhchttp.Upload(authConfig, contentType, "POST", ingressURL, body, contentLength, manifestInfo, file, timeout)
+		uploadStatus, _, requestID, err := crhchttp.Upload(authConfig, contentType, "POST", ingressURL, body, contentLength, manifestInfo, file, timeout)
+		attemptTime := metav1.NewTime(now())
+		cr.Status.Upload.LastUploadAttemptTime = attemptTime
 		cr.Status.Upload.LastUploadStatus = uploadStatus
 		cr.Status.Upload.LastPayloadName = file
 		cr.Status.Upload.LastPayloadFiles = manifestInfo.Files
@@ -703,7 +750,7 @@ func (r *MetricsConfigReconciler) uploadFiles(authConfig *crhchttp.AuthConfig, c
 			return nil
 		}
 		if strings.Contains(uploadStatus, "202") {
-			cr.Status.Upload.LastSuccessfulUploadTime = uploadTime
+			cr.Status.Upload.LastSuccessfulUploadTime = attemptTime
 			// remove the tar.gz after a successful upload
 			log.Info("removing tar file since upload was successful")
 			if err := os.Remove(filepath.Join(dirCfg.Upload.Path, file)); err != nil {
@@ -984,7 +1031,9 @@ func (r *MetricsConfigReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 
 	// Initial returned result -> requeue reconcile after 5 min.
 	// This result is replaced if upload or status update results in error.
-	var result = ctrl.Result{RequeueAfter: time.Minute * 5}
+	// Failed POSTs also rely on this interval; last_upload_attempt_time still
+	// blocks an earlier status-watch reconcile from POSTing again.
+	var result = ctrl.Result{RequeueAfter: reconcileRequeue}
 	var errorSlice []error
 
 	if cr.Spec.Upload.UploadToggle != nil && *cr.Spec.Upload.UploadToggle {
@@ -997,8 +1046,10 @@ func (r *MetricsConfigReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		log.Info("configuration is for restricted-network cluster")
 	}
 
-	// remove old reports if maximum report count has been exceeded
-	if err := packager.TrimPackages(cr); err != nil {
+	// remove old reports if maximum report count has been exceeded. An
+	// archive held back by the upload retry cooldown is exempt so it cannot
+	// be trimmed before it gets another delivery attempt.
+	if err := packager.TrimPackages(cr, trimExemptFiles(cr)...); err != nil {
 		result = ctrl.Result{}
 		errorSlice = append(errorSlice, err)
 	}
@@ -1010,7 +1061,7 @@ func (r *MetricsConfigReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	}
 	cr.Status.Packaging.PackagedFiles = uploadFiles
 
-	if err := r.Status().Update(ctx, cr); err != nil {
+	if err := r.updateStatusWithRetry(ctx, req, cr); err != nil {
 		log.Info("failed to update MetricsConfig status", "error", err)
 		result = ctrl.Result{}
 		errorSlice = append(errorSlice, err)
@@ -1037,6 +1088,85 @@ func (r *MetricsConfigReconciler) updateStatusAndLogError(ctx context.Context, c
 	if err := r.Status().Update(ctx, cr); err != nil {
 		log.Info("failed to update MetricsConfig status", "error", err)
 	}
+}
+
+// trimExemptFiles returns the report group that must survive a retention
+// trim: while an unsuccessful POST holds the upload queue for its 5-minute
+// cooldown, the archive awaiting its retry is exempt so trimming cannot
+// delete a deferred report before it gets another delivery attempt.
+func trimExemptFiles(cr *metricscfgv1beta1.MetricsConfig) []string {
+	if uploadInCooldown(cr) && cr.Status.Upload.LastPayloadName != "" {
+		return []string{cr.Status.Upload.LastPayloadName}
+	}
+	return nil
+}
+
+// updateStatusWithRetry persists the status computed by this reconcile,
+// retrying on conflict so that the upload outcome (in particular
+// last_upload_attempt_time) survives a concurrent CR edit. Without the
+// retry, a CR edit that lands while a report POST is in flight makes the
+// stale status write fail, and the next reconcile would see no recent
+// attempt and POST the same archive again within the cooldown.
+//
+// The report POST happened before this call and is never repeated here: the
+// retry only rewrites status. On each attempt the CR is re-read through the
+// uncached API reader (the informer cache may not yet reflect the write that
+// caused the conflict), the status computed by this reconcile is reapplied
+// onto the fresh object, and the write is retried with the fresh
+// resourceVersion. An upload attempt that is newer than ours (recorded by
+// another writer between our POST and this write) is never overwritten. If
+// the concurrent edit changed the spec, cached validation results computed
+// against the old spec are dropped so the next reconcile re-validates.
+func (r *MetricsConfigReconciler) updateStatusWithRetry(ctx context.Context, req ctrl.Request, cr *metricscfgv1beta1.MetricsConfig) error {
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		err := r.Status().Update(ctx, cr)
+		if err == nil || !k8sErrors.IsConflict(err) {
+			return err
+		}
+
+		// refresh through the uncached reader: the cached client can still
+		// hold the resourceVersion that just caused the conflict
+		reader := r.apiReader
+		if reader == nil {
+			reader = r
+		}
+		fresh := &metricscfgv1beta1.MetricsConfig{}
+		if getErr := reader.Get(ctx, req.NamespacedName, fresh); getErr != nil {
+			return getErr
+		}
+		if fresh.UID != cr.UID {
+			// The CR was deleted and recreated while this reconcile was
+			// running. The computed status belongs to the old instance and
+			// must not overwrite the status of the new one; the new object
+			// gets its own reconcile.
+			log.Info("MetricsConfig was recreated during reconcile; discarding the status update",
+				"staleUID", cr.UID, "currentUID", fresh.UID)
+			return nil
+		}
+
+		// Keep the upload outcome of a newer attempt recorded by another writer.
+		upload := cr.Status.Upload
+		if fresh.Status.Upload.LastUploadAttemptTime.After(upload.LastUploadAttemptTime.Time) {
+			upload = fresh.Status.Upload
+		}
+
+		// Preserve concurrent spec changes: only the status subresource is
+		// replaced by Status().Update. Reapply the whole status computed by
+		// this reconcile, then retry the write with the fresh resourceVersion.
+		fresh.Status = cr.Status
+		fresh.Status.Upload = upload
+		if !reflect.DeepEqual(fresh.Spec, cr.Spec) {
+			// The status was computed against the old spec, so any cached
+			// validation verdicts — like a source check that ran against the
+			// previous api_url — may no longer apply. Reset the source check
+			// timestamp so the next reconcile re-validates before an upload
+			// can be authorized against the new spec.
+			fresh.Status.Source.LastSourceCheckTime = metav1.Time{}
+			log.Info("MetricsConfig spec changed during reconcile; the source check will run again")
+		}
+		*cr = *fresh
+		return err
+	})
 }
 
 // concatErrs combines all the errors into one error
