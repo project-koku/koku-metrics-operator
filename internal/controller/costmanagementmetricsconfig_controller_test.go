@@ -255,6 +255,11 @@ func setup() error {
 				return fmt.Errorf("could not create %s directory: %v", reportPath, err)
 			}
 			for _, reportFile := range directory.files {
+				if directory.dirName == "upload" {
+					// The legacy archive fixture has no owner; uploads require a matching cluster ID.
+					writeTestPayload(GinkgoTB(), filepath.Join(reportPath, reportFile))
+					continue
+				}
 				_, err := Copy(directory.fileMode, filepath.Join("test_files/", reportFile), filepath.Join(reportPath, reportFile))
 				if err != nil {
 					return fmt.Errorf("could not copy %s file: %v", reportFile, err)

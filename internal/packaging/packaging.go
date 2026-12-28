@@ -16,6 +16,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -26,6 +27,7 @@ import (
 	logr "sigs.k8s.io/controller-runtime/pkg/log"
 
 	metricscfgv1beta1 "github.com/project-koku/koku-metrics-operator/api/v1beta1"
+	"github.com/project-koku/koku-metrics-operator/internal/cloudid"
 	"github.com/project-koku/koku-metrics-operator/internal/dirconfig"
 	"github.com/project-koku/koku-metrics-operator/internal/strset"
 )
@@ -68,7 +70,13 @@ var (
 	BUFFERSIZE int64 = 10 * megaByte
 
 	// ErrNoReports a "no reports" Error type
-	ErrNoReports = errors.New("reports not found")
+	ErrNoReports  = errors.New("reports not found")
+	errHeaderOnly = errors.New("report has a header but no data rows")
+
+	// openstackFileMarker identifies OpenStack report files, which are packaged in their own payload.
+	openstackFileMarker = "cm-openstack-"
+	// Splitting appends a numeric part number directly after YYYYMM.
+	openstackReport = regexp.MustCompile(`cm-openstack-(.+)-(instance|vm)-usage-[0-9]{6,}\.csv$`)
 
 	// Set boolean on whether community or certified
 	isCertified bool = false
@@ -99,10 +107,14 @@ type manifestInfo struct {
 	manifest Manifest
 	filename string
 }
+
+// fileTracker groups the staged CSV files. costfiles, rosfiles and allfiles (cost + ros) belong to the
+// OpenShift payload; ospfiles are OpenStack reports grouped by cloud token, each cloud getting its own payload.
 type fileTracker struct {
 	costfiles map[int]string
 	rosfiles  map[int]string
 	allfiles  map[int]string
+	ospfiles  map[string]map[int]string
 }
 
 func newFileTracker() fileTracker {
@@ -110,6 +122,7 @@ func newFileTracker() fileTracker {
 		costfiles: make(map[int]string, 4),
 		rosfiles:  make(map[int]string, 1),
 		allfiles:  make(map[int]string, 5),
+		ospfiles:  make(map[string]map[int]string, 1),
 	}
 }
 
@@ -169,6 +182,13 @@ func (p *FilePackager) buildLocalCSVFileList(fileList []os.FileInfo, stagingDire
 			continue
 		}
 		csvFilePath := filepath.Join(stagingDirectory, file.Name())
+		if token, ok := openStackFileToken(file.Name()); ok {
+			if tracker.ospfiles[token] == nil {
+				tracker.ospfiles[token] = make(map[int]string, 1)
+			}
+			tracker.ospfiles[token][idx] = csvFilePath
+			continue
+		}
 		if strings.Contains(file.Name(), "ros-openshift") {
 			tracker.rosfiles[idx] = csvFilePath
 		} else {
@@ -179,35 +199,86 @@ func (p *FilePackager) buildLocalCSVFileList(fileList []os.FileInfo, stagingDire
 	return tracker
 }
 
-func (p *FilePackager) getManifest(archiveFiles fileTracker, filePath string, cr *metricscfgv1beta1.MetricsConfig) {
-	// setup the manifest
+func (p *FilePackager) uploadNames(files map[int]string) []string {
+	var names []string
+	for idx, f := range files {
+		names = append(names, p.createCSVUploadName(f, idx))
+	}
+	return names
+}
+
+func (p *FilePackager) newManifest(uid, clusterID string, files, rosFiles map[int]string, start, end time.Time, filename string, cr *metricscfgv1beta1.MetricsConfig) manifestInfo {
 	manifestDate := metav1.Now()
-	var costFiles []string
-	for idx, costFile := range archiveFiles.costfiles {
-		uploadName := p.createCSVUploadName(costFile, idx)
-		costFiles = append(costFiles, uploadName)
-	}
-	var rosFiles []string
-	for idx, rosFile := range archiveFiles.rosfiles {
-		uploadName := p.createCSVUploadName(rosFile, idx)
-		rosFiles = append(rosFiles, uploadName)
-	}
-	p.manifest = manifestInfo{
+	return manifestInfo{
 		manifest: manifest{
-			UUID:         p.uid,
-			ClusterID:    cr.Status.ClusterID,
+			UUID:         uid,
+			ClusterID:    clusterID,
 			Version:      cr.Status.OperatorCommit,
 			Date:         manifestDate.UTC(),
-			Files:        costFiles,
-			ROSFiles:     rosFiles,
-			Start:        p.start.UTC(),
-			End:          p.end.UTC(),
+			Files:        p.uploadNames(files),
+			ROSFiles:     p.uploadNames(rosFiles),
+			Start:        start.UTC(),
+			End:          end.UTC(),
 			Certified:    isCertified,
 			CRStatus:     cr.Status,
 			DailyReports: true,
 		},
-		filename: filepath.Join(filePath, "manifest.json"),
+		filename: filename,
 	}
+}
+
+// getManifest sets up the OpenShift payload manifest.
+func (p *FilePackager) getManifest(archiveFiles fileTracker, filePath string, cr *metricscfgv1beta1.MetricsConfig) {
+	p.manifest = p.newManifest(p.uid, cr.Status.ClusterID, archiveFiles.costfiles, archiveFiles.rosfiles,
+		p.start, p.end, filepath.Join(filePath, "manifest.json"), cr)
+}
+
+// openStackFileToken returns the cloud token embedded in an OpenStack report filename, e.g.
+// cm-openstack-sno-a-instance-usage-202611.csv -> "sno-a".
+func openStackFileToken(name string) (string, bool) {
+	match := openstackReport.FindStringSubmatch(name)
+	if match == nil {
+		return "", false
+	}
+	return match[1], true
+}
+
+// OpenStackCloudIDsByToken maps each configured OpenStack cloud's report filename token to its cloud_id.
+func OpenStackCloudIDsByToken(cr *metricscfgv1beta1.MetricsConfig) map[string]string {
+	ids := make(map[string]string, len(cr.Spec.OpenStackPrometheusConfigs))
+	for _, cloud := range cr.Spec.OpenStackPrometheusConfigs {
+		if cloud.CloudID == "" || cloud.CloudID == cr.Status.ClusterID {
+			continue
+		}
+		ids[cloudid.Token(cloud.CloudID)] = cloud.CloudID
+	}
+	return ids
+}
+
+// writePackage renders the manifest and writes the tarball(s) for one payload. When split is true,
+// each file goes into its own tarball (all sharing the same manifest).
+func (p *FilePackager) writePackage(m manifestInfo, filenameBase string, files map[int]string, split bool) error {
+	log.Info("rendering manifest", "manifest", m.filename)
+	if err := m.renderManifest(); err != nil {
+		return err
+	}
+	defer os.Remove(m.filename)
+	if split {
+		var written []string
+		for idx, fileName := range files {
+			fileMap := map[int]string{idx: fileName}
+			tarFileName := filenameBase + "-" + strconv.Itoa(idx) + ".tar.gz"
+			if err := p.writeTarball(tarFileName, m.filename, fileMap); err != nil {
+				for _, path := range written {
+					err = errors.Join(err, os.Remove(path))
+				}
+				return err
+			}
+			written = append(written, filepath.Join(p.DirCfg.Upload.Path, tarFileName))
+		}
+		return nil
+	}
+	return p.writeTarball(filenameBase+".tar.gz", m.filename, files)
 }
 
 func (p *FilePackager) addFileToTarWriter(uploadName, filePath string, tarWriter *tar.Writer) error {
@@ -248,16 +319,19 @@ func (p *FilePackager) writeTarball(tarFileName, manifestFileName string, archiv
 	log.Info("generating tar.gz", "tarFile", tarFilePath)
 
 	// create the tarfile
-	tarFile, err := os.Create(tarFilePath)
+	tarFile, err := os.CreateTemp(p.DirCfg.Staging.Path, "archive-*")
 	if err != nil {
 		return fmt.Errorf("writeTarball: error creating tar file: %v", err)
 	}
-	defer tarFile.Close()
+	defer os.Remove(tarFile.Name())
+	defer func() {
+		if tarFile != nil {
+			tarFile.Close()
+		}
+	}()
 
 	gzipWriter := gzip.NewWriter(tarFile)
-	defer gzipWriter.Close()
 	tw := tar.NewWriter(gzipWriter)
-	defer tw.Close()
 
 	// add the files to the tarFile
 	for idx, filePath := range archiveFiles {
@@ -272,45 +346,60 @@ func (p *FilePackager) writeTarball(tarFileName, manifestFileName string, archiv
 		return fmt.Errorf("writeTarball: failed to create tar file: %v", err)
 	}
 
-	return tarFile.Sync()
+	if err := errors.Join(tw.Close(), gzipWriter.Close(), tarFile.Sync()); err != nil {
+		return fmt.Errorf("finalizing archive: %w", err)
+	}
+	name := tarFile.Name()
+	err = tarFile.Close()
+	tarFile = nil
+	if err != nil {
+		return fmt.Errorf("closing archive: %w", err)
+	}
+	return os.Rename(name, tarFilePath)
 }
 
 // writePart writes a portion of a split file into a new file
-func (p *FilePackager) writePart(fileName string, csvReader *csv.Reader, csvHeader []string, num int64) (*os.File, bool, error) {
-	log := log.WithName("writePart")
-	fileNamePart := strings.TrimSuffix(fileName, ".csv")
-	sizeEstimate := 0
-	splitFileName := fileNamePart + strconv.FormatInt(num, 10) + ".csv"
-	log.Info("creating file ", "file", splitFileName)
-	splitFile, err := os.Create(splitFileName)
+func (p *FilePackager) writePart(fileName string, csvReader *csv.Reader, csvHeader []string, num int64) (os.FileInfo, bool, error) {
+	// Read ahead before creating a part: the previous part may have hit the
+	// size limit on the last row, leaving only the header for this one.
+	row, err := csvReader.Read()
+	if errors.Is(err, io.EOF) && num > 1 {
+		return nil, true, nil
+	}
 	if err != nil {
-		return nil, false, fmt.Errorf("writePart: error creating file: %v", err)
+		return nil, false, fmt.Errorf("reading first row of part: %w", err)
 	}
-	// Create the csv writer
+	splitFileName := strings.TrimSuffix(fileName, ".csv") + strconv.FormatInt(num, 10) + ".csv"
+	splitFile, err := os.OpenFile(splitFileName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return nil, false, fmt.Errorf("writePart: error creating file: %w", err)
+	}
 	writer := csv.NewWriter(splitFile)
-	// Preserve the header
-	if err := writer.Write(csvHeader); err != nil {
-		return nil, false, err
-	}
-	for {
-		row, err := csvReader.Read()
-		if errors.Is(err, io.EOF) {
-			writer.Flush()
-			return splitFile, true, nil
-		} else if err != nil {
-			return nil, false, err
-		}
-		if err := writer.Write(row); err != nil {
-			return nil, false, err
+	sizeEstimate := 0
+	eof := false
+	err = writer.Write(csvHeader)
+	for err == nil {
+		if err = writer.Write(row); err != nil {
+			break
 		}
 		rowLen := len(strings.Join(row, ","))
-		rowSize := rowLen + int(float64(rowLen)*variance)
-		sizeEstimate += rowSize
+		sizeEstimate += rowLen + int(float64(rowLen)*variance)
 		if sizeEstimate >= int(p.maxBytes) {
-			writer.Flush()
-			return splitFile, false, nil
+			break
+		}
+		row, err = csvReader.Read()
+		if errors.Is(err, io.EOF) {
+			eof, err = true, nil
+			break
 		}
 	}
+	writer.Flush()
+	info, statErr := splitFile.Stat()
+	if err := errors.Join(err, writer.Error(), statErr, splitFile.Close()); err != nil {
+		os.Remove(splitFileName)
+		return nil, false, err
+	}
+	return info, eof, nil
 }
 
 // getIndex returns the index of an element in an array
@@ -326,38 +415,52 @@ func getIndex(array []string, val string) (int, error) {
 
 // getStartEnd grabs the start and end interval from the csvFile
 func (p *FilePackager) getStartEnd(filePath string) error {
+	start, end, err := readStartEnd(filePath)
+	if err != nil {
+		return err
+	}
+	p.start, p.end = start, end
+	return nil
+}
+
+// readStartEnd returns the first interval_start and the last interval_end of the csvFile.
+func readStartEnd(filePath string) (start, end time.Time, err error) {
 	csvFile, err := os.Open(filePath)
 	if err != nil {
-		return fmt.Errorf("getStartEnd: error opening file: %v", err)
+		return start, end, fmt.Errorf("getStartEnd: error opening file: %v", err)
 	}
+	defer csvFile.Close()
 	csvReader := csv.NewReader(csvFile)
 	csvHeader, err := csvReader.Read()
 	if err != nil {
-		return fmt.Errorf("getStartEnd: error reading file: %v", err)
+		return start, end, fmt.Errorf("getStartEnd: error reading file: %v", err)
 	}
 	startIndex, err := getIndex(csvHeader, "interval_start")
 	if err != nil {
-		return fmt.Errorf("getStartEnd: error getting the start index: %v", err)
+		return start, end, fmt.Errorf("getStartEnd: error getting the start index: %v", err)
 	}
 	endIndex, err := getIndex(csvHeader, "interval_end")
 	if err != nil {
-		return fmt.Errorf("getStartEnd: error getting the end index: %v", err)
+		return start, end, fmt.Errorf("getStartEnd: error getting the end index: %v", err)
 	}
 	// grab the first line to get the initial interval start
 	firstLine, err := csvReader.Read()
+	if errors.Is(err, io.EOF) {
+		return start, end, errHeaderOnly
+	}
 	if err != nil {
-		return fmt.Errorf("getStartEnd: error reading file: %v", err)
+		return start, end, fmt.Errorf("getStartEnd: error reading file: %v", err)
 	}
 	startInterval := firstLine[startIndex]
-	p.start, _ = time.Parse("2006-01-02 15:04:05.999999999 -0700 MST", startInterval)
+	start, _ = time.Parse("2006-01-02 15:04:05.999999999 -0700 MST", startInterval)
 	// need to grab the last line in the file to get the last interval end
 	lastLine, err := getLastRow(csvReader, firstLine)
 	if err != nil {
-		return fmt.Errorf("getStartEnd: getLastRow: %v", err)
+		return start, end, fmt.Errorf("getStartEnd: getLastRow: %v", err)
 	}
 	endInterval := lastLine[endIndex]
-	p.end, _ = time.Parse("2006-01-02 15:04:05.999999999 -0700 MST", endInterval)
-	return nil
+	end, _ = time.Parse("2006-01-02 15:04:05.999999999 -0700 MST", endInterval)
+	return start, end, nil
 }
 
 func getLastRow(csvReader *csv.Reader, firstRow []string) ([]string, error) {
@@ -391,30 +494,33 @@ func (p *FilePackager) splitFiles(filePath string, fileList []os.FileInfo) ([]os
 			// open the file
 			csvFile, err := os.Open(absPath)
 			if err != nil {
-				return nil, false, fmt.Errorf("splitFiles: error opening file: %v", err)
+				return splitFiles, false, fmt.Errorf("splitFiles: error opening file: %v", err)
 			}
+			defer csvFile.Close()
 			csvReader := csv.NewReader(csvFile)
 			csvHeader, err := csvReader.Read()
 			if err != nil {
-				return nil, false, fmt.Errorf("splitFiles: error reading file: %v", err)
+				return splitFiles, false, fmt.Errorf("splitFiles: error reading file: %v", err)
 			}
 			var part int64 = 1
 			for {
-				newFile, eof, err := p.writePart(absPath, csvReader, csvHeader, part)
+				info, eof, err := p.writePart(absPath, csvReader, csvHeader, part)
 				if err != nil {
-					return nil, false, fmt.Errorf("splitFiles: error writing part: %v", err)
+					return splitFiles, false, fmt.Errorf("splitFiles: error writing part: %v", err)
 				}
-				info, err := newFile.Stat()
-				if err != nil {
-					return nil, false, fmt.Errorf("splitFiles: error getting file stats: %v", err)
+				if info == nil {
+					break
 				}
 				splitFiles = append(splitFiles, info)
 				part++
-				if eof || part >= maxSplits {
+				if eof {
 					break
 				}
+				if part > maxSplits {
+					return splitFiles, false, fmt.Errorf("splitFiles: exceeded %d parts", maxSplits)
+				}
 			}
-			os.Remove(absPath)
+			// Keep the original until the entire payload is packaged.
 		} else {
 			splitFiles = append(splitFiles, file)
 		}
@@ -435,49 +541,86 @@ func (p *FilePackager) needSplit(fileList []os.FileInfo) bool {
 	return false
 }
 
-// moveOrCopyFiles moves files from reportsDirectory to stagingDirectory
-func (p *FilePackager) moveOrCopyFiles(cr *metricscfgv1beta1.MetricsConfig) ([]os.FileInfo, error) {
-	log := log.WithName("moveOrCopyFiles")
-	var files []os.FileInfo
+type stagedPayload struct {
+	files      []os.FileInfo
+	start, end time.Time
+	cloudID    string
+}
 
-	// move all files
+// Resolve ownership before moving reports. Unknown tokens may belong to a
+// removed cloud; keep those originals available if the owner returns.
+func (p *FilePackager) moveOrCopyFiles(cr *metricscfgv1beta1.MetricsConfig) (map[string]*stagedPayload, error) {
 	fileList, err := os.ReadDir(p.DirCfg.Reports.Path)
 	if err != nil {
-		return nil, fmt.Errorf("moveOrCopyFiles: could not read reports directory: %v", err)
+		return nil, fmt.Errorf("moveOrCopyFiles: could not read reports directory: %w", err)
 	}
-	if len(fileList) <= 0 {
+	if len(fileList) == 0 {
 		return nil, ErrNoReports
 	}
 
-	// remove all files from staging directory
-	if cr.Status.Packaging.PackagingError == "" {
-		// Only clear the staging directory if previous packaging was successful
-		log.Info("clearing out staging directory")
-		if err := p.DirCfg.Staging.RemoveContents(); err != nil {
-			return nil, fmt.Errorf("moveOrCopyFiles: could not clear staging: %v", err)
-		}
-	}
-
-	log.Info("moving or copying report files to staging directory")
+	var errs []error
+	groups := make(map[string]*stagedPayload)
+	cloudIDs := OpenStackCloudIDsByToken(cr)
 	for _, file := range fileList {
-		if !strings.HasSuffix(file.Name(), ".csv") {
+		if !file.Type().IsRegular() || !strings.HasSuffix(file.Name(), ".csv") {
 			continue
 		}
-
 		from := filepath.Join(p.DirCfg.Reports.Path, file.Name())
+		token, osp := openStackFileToken(file.Name())
+		var start, end time.Time
+		if strings.Contains(file.Name(), openstackFileMarker) {
+			if !osp || cloudIDs[token] == "" {
+				log.Info("retaining OpenStack report without a configured owner", "file", file.Name())
+				continue
+			}
+			start, end, err = readStartEnd(from)
+			if errors.Is(err, errHeaderOnly) {
+				continue
+			}
+			if err == nil && (start.IsZero() || end.IsZero()) {
+				err = errors.New("invalid interval timestamp")
+			}
+			if err != nil {
+				errs = append(errs, fmt.Errorf("invalid OpenStack report %s: %w", file.Name(), err))
+				continue
+			}
+		}
 		to := filepath.Join(p.DirCfg.Staging.Path, p.uid+"-"+file.Name())
-
 		if err := p.FilesAction(from, to); err != nil {
-			return nil, fmt.Errorf("moveOrCopyFiles: failed to copy/move files: %v", err)
+			errs = append(errs, fmt.Errorf("staging %s: %w", file.Name(), err))
+			continue
 		}
-
-		newFile, err := os.Stat(to)
+		info, err := os.Stat(to)
 		if err != nil {
-			return nil, fmt.Errorf("moveOrCopyFiles: failed to get new file stats: %v", err)
+			errs = append(errs, fmt.Errorf("reading staged report: %w", err), p.restoreReport(to))
+			continue
 		}
-		files = append(files, newFile)
+		group := groups[token]
+		if group == nil {
+			group = &stagedPayload{cloudID: cloudIDs[token]}
+			groups[token] = group
+		}
+		group.files = append(group.files, info)
+		if group.start.IsZero() || start.Before(group.start) {
+			group.start = start
+		}
+		if end.After(group.end) {
+			group.end = end
+		}
 	}
-	return files, nil
+	return groups, errors.Join(errs...)
+}
+
+// In copy mode the source still exists. Restore moved inputs on failure so
+// retries do not depend on the controller retaining PackagingError.
+func (p *FilePackager) restoreReport(staged string) error {
+	src := filepath.Join(p.DirCfg.Reports.Path, strings.TrimPrefix(filepath.Base(staged), p.uid+"-"))
+	if _, err := os.Lstat(src); os.IsNotExist(err) {
+		return os.Rename(staged, src)
+	} else if err != nil {
+		return err
+	}
+	return os.Remove(staged)
 }
 
 func (p *FilePackager) TrimPackages(cr *metricscfgv1beta1.MetricsConfig) error {
@@ -532,7 +675,6 @@ func (p *FilePackager) TrimPackages(cr *metricscfgv1beta1.MetricsConfig) error {
 
 // PackageReports is responsible for packing report files for upload
 func (p *FilePackager) PackageReports(cr *metricscfgv1beta1.MetricsConfig) error {
-	log := log.WithName("PackageReports")
 	p.maxBytes = *cr.Status.Packaging.MaxSize * megaByte
 	p.uid = uuid.New().String()
 	p.createdTimestamp = strings.Replace(time.Now().Format(timestampFormat), ".", "_", 1)
@@ -542,58 +684,73 @@ func (p *FilePackager) PackageReports(cr *metricscfgv1beta1.MetricsConfig) error
 		return fmt.Errorf("PackageReports: could not check directory: %v", err)
 	}
 
-	// move CSV reports from data directory to staging directory
-	filesToPackage, err := p.moveOrCopyFiles(cr)
+	groups, err := p.moveOrCopyFiles(cr)
 	if errors.Is(err, ErrNoReports) {
-		log.Info("no payload to generate")
 		return nil
-	} else if err != nil {
-		return fmt.Errorf("PackageReports: %v", err)
 	}
-	// get the start and end dates from the report
-	log.Info("getting the start and end intervals for the manifest")
-	for _, file := range filesToPackage {
-		absPath := filepath.Join(p.DirCfg.Staging.Path, file.Name())
-		if strings.Contains(file.Name(), "cm-openshift-pod") || (p.start.IsZero() && strings.Contains(file.Name(), "ros-openshift")) {
-			if err := p.getStartEnd(absPath); err != nil {
-				return fmt.Errorf("PackageReports: %v", err)
-			}
-		}
-	}
-
-	// check if the files need to be split
-	log.Info("checking to see if the report files need to be split")
-	filesToPackage, split, err := p.splitFiles(p.DirCfg.Staging.Path, filesToPackage)
+	var errs []error
 	if err != nil {
-		return fmt.Errorf("PackageReports: %v", err)
+		errs = append(errs, err)
 	}
-	tracker := p.buildLocalCSVFileList(filesToPackage, p.DirCfg.Staging.Path)
-	p.getManifest(tracker, p.DirCfg.Staging.Path, cr)
-	log.Info("rendering manifest", "manifest", p.manifest.filename)
-	if err := p.manifest.renderManifest(); err != nil {
-		return fmt.Errorf("PackageReports: %v", err)
-	}
-
-	filenameBase := p.createdTimestamp + "-cost-mgmt"
-
-	if split {
-		for idx, fileName := range tracker.allfiles {
-			fileMap := map[int]string{idx: fileName}
-			tarFileName := filenameBase + "-" + strconv.Itoa(idx) + ".tar.gz"
-			if err := p.writeTarball(tarFileName, p.manifest.filename, fileMap); err != nil {
-				return fmt.Errorf("PackageReports: %v", err)
+	for token, group := range groups {
+		packageErr := p.packagePayload(cr, token, group)
+		if packageErr != nil {
+			errs = append(errs, fmt.Errorf("packaging payload %q: %w", token, packageErr))
+		} else {
+			cr.Status.Packaging.LastSuccessfulPackagingTime = metav1.Now()
+		}
+		// Only clean up inputs belonging to this payload, never all of staging.
+		for _, file := range group.files {
+			path := filepath.Join(p.DirCfg.Staging.Path, file.Name())
+			if packageErr != nil {
+				err = p.restoreReport(path)
+			} else {
+				err = os.Remove(path)
+			}
+			if err != nil {
+				errs = append(errs, err)
 			}
 		}
-	} else {
-		tarFileName := filenameBase + ".tar.gz"
-		if err := p.writeTarball(tarFileName, p.manifest.filename, tracker.allfiles); err != nil {
-			return fmt.Errorf("PackageReports: %v", err)
+	}
+	return errors.Join(errs...)
+}
+
+func (p *FilePackager) packagePayload(cr *metricscfgv1beta1.MetricsConfig, token string, group *stagedPayload) error {
+	staging := p.DirCfg.Staging.Path
+	if token == "" {
+		p.start, p.end = time.Time{}, time.Time{}
+		for _, file := range group.files {
+			if strings.Contains(file.Name(), "cm-openshift-pod") || (p.start.IsZero() && strings.Contains(file.Name(), "ros-openshift")) {
+				if err := p.getStartEnd(filepath.Join(staging, file.Name())); err != nil {
+					return err
+				}
+			}
 		}
 	}
-
-	log.Info("file packaging was successful")
-	cr.Status.Packaging.LastSuccessfulPackagingTime = metav1.Now()
-	return nil
+	files, split, err := p.splitFiles(staging, group.files)
+	// Split parts are disposable, even when a subsequent split or write fails.
+	originals := make(map[string]bool, len(group.files))
+	for _, file := range group.files {
+		originals[file.Name()] = true
+	}
+	for _, file := range files {
+		if !originals[file.Name()] {
+			defer os.Remove(filepath.Join(staging, file.Name()))
+		}
+	}
+	if err != nil {
+		return err
+	}
+	tracker := p.buildLocalCSVFileList(files, staging)
+	filenameBase := p.createdTimestamp + "-cost-mgmt"
+	if token == "" {
+		p.getManifest(tracker, staging, cr)
+		return p.writePackage(p.manifest, filenameBase, tracker.allfiles, split)
+	}
+	ospFiles := tracker.ospfiles[token]
+	m := p.newManifest(uuid.New().String(), group.cloudID, ospFiles, nil, group.start, group.end,
+		filepath.Join(staging, "manifest-openstack-"+token+".json"), cr)
+	return p.writePackage(m, filenameBase+"-openstack-"+token, ospFiles, split)
 }
 
 func (p *FilePackager) GetFileInfo(file string) (FileInfoManifest, error) {

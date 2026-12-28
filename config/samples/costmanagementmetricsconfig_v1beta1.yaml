@@ -21,3 +21,27 @@ spec:
     upload_cycle: 360
     upload_timeout: 30
     upload_toggle: true
+  # Optional: collect OpenStack (RHOSO) instance usage from the telemetry Prometheus.
+  # Each cloud produces cm-openstack-<cloud-token>-instance-usage-*.csv and
+  # cm-openstack-<cloud-token>-vm-usage-*.csv. Keep cloud_id stable and equal to the
+  # integration's source_ref. Never reuse it for another cloud with pending reports.
+  # One entry per OpenStack cloud (RHOSO control plane). Each cloud is queried through its own
+  # telemetry Prometheus and uploaded as its own payload, identified by cloud_id.
+  # openstack_prometheus_configs:
+  #   - cloud_id: cloud-one            # must be unique; used as the manifest cluster_id in cost management
+  #     source_name: cloud-one         # OpenStack integration name in cost management
+  #     create_source: true            # create the OpenStack integration if it does not exist
+  #     service_address: https://metric-storage-prometheus.openstack.svc:9090
+  #     ca_secret_ref:
+  #       name: rootca-internal
+  #       namespace: openstack
+  #       key: ca.crt
+  #     skip_tls_verification: false
+  #   - cloud_id: cloud-two
+  #     source_name: cloud-two
+  #     create_source: true
+  #     service_address: https://metric-storage-prometheus.openstack-two.svc:9090
+  #     ca_secret_ref:
+  #       name: rootca-internal
+  #       namespace: openstack-two
+  #       key: ca.crt

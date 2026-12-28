@@ -27,7 +27,7 @@ import (
 	"github.com/project-koku/koku-metrics-operator/internal/sources"
 )
 
-func writeTestPayload(t *testing.T, path string) {
+func writeTestPayload(t testing.TB, path string) {
 	t.Helper()
 	f, err := os.Create(path)
 	if err != nil {
@@ -36,7 +36,7 @@ func writeTestPayload(t *testing.T, path string) {
 	defer f.Close()
 	gz := gzip.NewWriter(f)
 	tw := tar.NewWriter(gz)
-	manifest := []byte(`{"uuid":"test-manifest","files":["a.csv"]}`)
+	manifest := []byte(`{"uuid":"test-manifest","cluster_id":"` + clusterID + `","files":["a.csv"]}`)
 	if err := tw.WriteHeader(&tar.Header{Name: "manifest.json", Mode: 0o600, Size: int64(len(manifest))}); err != nil {
 		t.Fatalf("write tar header: %v", err)
 	}
@@ -109,7 +109,7 @@ func TestUploadFilesValidatesIngressURL(t *testing.T) {
 
 			goroutinesBefore := runtime.NumGoroutine()
 			r := &MetricsConfigReconciler{}
-			if err := r.uploadFiles(authConfig, cr, dirCfg, &packaging.FilePackager{DirCfg: dirCfg}, []string{file}); err != nil {
+			if err := r.uploadFiles(authConfig, cr, dirCfg, &packaging.FilePackager{DirCfg: dirCfg}, []string{file}, nil); err != nil {
 				t.Fatalf("uploadFiles returned error: %v", err)
 			}
 
@@ -146,6 +146,43 @@ func TestUploadFilesValidatesIngressURL(t *testing.T) {
 	}
 }
 
+func TestUploadContinuesAfterRejectedPayload(t *testing.T) {
+	var attempts atomic.Int32
+	api := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		_, _ = io.Copy(io.Discard, req.Body)
+		if attempts.Add(1) == 1 {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer api.Close()
+	dir := &dirconfig.DirectoryConfig{}
+	dir.Upload.Path = t.TempDir()
+	files := []string{"first.tar.gz", "second.tar.gz"}
+	for _, name := range files {
+		writeTestPayload(t, filepath.Join(dir.Upload.Path, name))
+	}
+	cr := &metricscfgv1beta1.MetricsConfig{}
+	cr.Status.APIURL = api.URL
+	cr.Status.Upload.UploadWait = new(int64)
+	cr.Status.Upload.UploadTimeout = new(metricscfgv1beta1.DefaultUploadTimeout)
+	auth := &crhchttp.AuthConfig{Authentication: metricscfgv1beta1.Token}
+	r := &MetricsConfigReconciler{}
+	if err := r.uploadFiles(auth, cr, dir, &packaging.FilePackager{DirCfg: dir}, files, nil); err != nil {
+		t.Fatal(err)
+	}
+	if attempts.Load() != 2 || !strings.Contains(cr.Status.Upload.UploadError, files[0]) || !strings.Contains(cr.Status.Upload.UploadError, "400") {
+		t.Fatalf("attempts=%d error=%q", attempts.Load(), cr.Status.Upload.UploadError)
+	}
+	if _, err := os.Stat(filepath.Join(dir.Upload.Path, files[0])); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir.Upload.Path, files[1])); !os.IsNotExist(err) {
+		t.Fatal("accepted payload was not removed")
+	}
+}
+
 func TestUploadFilesTimeout(t *testing.T) {
 	api := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		_, _ = io.Copy(io.Discard, req.Body)
@@ -171,7 +208,7 @@ func TestUploadFilesTimeout(t *testing.T) {
 	r := &MetricsConfigReconciler{}
 	ReflectSpec(r, cr)
 	auth := &crhchttp.AuthConfig{Authentication: metricscfgv1beta1.ServiceAccount}
-	if err := r.uploadFiles(auth, cr, dirCfg, &packaging.FilePackager{DirCfg: dirCfg}, []string{file}); err != nil {
+	if err := r.uploadFiles(auth, cr, dirCfg, &packaging.FilePackager{DirCfg: dirCfg}, []string{file}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(cr.Status.Upload.UploadError, "deadline exceeded") {
@@ -203,7 +240,7 @@ func TestUploadFilesValidatesIngressURLBeforeWaiting(t *testing.T) {
 
 	start := time.Now()
 	r := &MetricsConfigReconciler{}
-	if err := r.uploadFiles(&crhchttp.AuthConfig{Authentication: metricscfgv1beta1.Token}, cr, dirCfg, &packaging.FilePackager{DirCfg: dirCfg}, []string{file}); err != nil {
+	if err := r.uploadFiles(&crhchttp.AuthConfig{Authentication: metricscfgv1beta1.Token}, cr, dirCfg, &packaging.FilePackager{DirCfg: dirCfg}, []string{file}, nil); err != nil {
 		t.Fatalf("uploadFiles returned error: %v", err)
 	}
 	if elapsed := time.Since(start); elapsed > 5*time.Second {
