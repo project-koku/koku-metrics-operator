@@ -1166,13 +1166,18 @@ func TestPackageReportsAfterEmptyRetry(t *testing.T) {
 	}
 }
 
-func TestMalformedReportKeepsBatchForRetry(t *testing.T) {
-	const header = "interval_start,interval_end,resource\n"
-	const row = "2026-12-10 12:00:00 +0000 UTC,2026-12-10 12:59:59 +0000 UTC,node\n"
+func TestDamagedReportDoesNotBlockBatch(t *testing.T) {
+	const (
+		header = "interval_start,interval_end,resource\n"
+		row    = "2026-12-10 12:00:00 +0000 UTC,2026-12-10 12:59:59 +0000 UTC,node\n"
+		node   = "cm-openshift-node-usage-202612.csv"
+		pod    = "cm-openshift-pod-usage-202612.csv"
+	)
 	for name, contents := range map[string]string{
 		"missing header":  "",
 		"missing columns": "resource\n",
 		"partial row":     header + "partial\n",
+		"torn last row":   header + row + "2026-12-10 13",
 		"invalid start":   header + strings.Replace(row, "12:00:00", "invalid", 1),
 		"invalid end":     header + strings.Replace(row, "12:59:59", "invalid", 1),
 	} {
@@ -1182,20 +1187,49 @@ func TestMalformedReportKeepsBatchForRetry(t *testing.T) {
 			config := &metricscfgv1beta1.MetricsConfig{}
 			maxSize := int64(100)
 			config.Status.Packaging.MaxSize = &maxSize
-			for file, data := range map[string]string{
-				"cm-openshift-node-usage-202612.csv": header + row,
-				"cm-openshift-pod-usage-202612.csv":  contents,
-			} {
+			for file, data := range map[string]string{node: header + row, pod: contents} {
 				if err := os.WriteFile(filepath.Join(dirs.Reports.Path, file), []byte(data), 0600); err != nil {
 					t.Fatal(err)
 				}
 			}
-			if err := p.PackageReports(config); err == nil {
-				t.Fatal("expected a malformed report error")
+			if err := p.PackageReports(config); err != nil {
+				t.Fatal(err)
 			}
-			if files, err := dirs.Reports.GetFiles(); err != nil || len(files) != 2 {
-				t.Fatalf("expected both source reports to remain, got %v, %v", files, err)
+			if files, err := dirs.Reports.GetFiles(); err != nil || len(files) != 1 || files[0] != pod+".invalid" {
+				t.Fatalf("expected only the damaged report to remain, got %v, %v", files, err)
+			}
+			packages, err := dirs.Upload.GetFilesFullPath()
+			if err != nil || len(packages) != 1 {
+				t.Fatalf("expected one package, got %v, %v", packages, err)
+			}
+			info, err := p.GetFileInfo(packages[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC); len(info.Files) != 1 || !info.Start.Equal(want) {
+				t.Fatalf("expected the node report from %v, got %v from %v", want, info.Files, info.Start)
 			}
 		})
+	}
+}
+
+func TestUnreadableReportKeepsBatchForRetry(t *testing.T) {
+	dirs := genDirCfg(t, t.TempDir())
+	config := &metricscfgv1beta1.MetricsConfig{}
+	maxSize := int64(100)
+	config.Status.Packaging.MaxSize = &maxSize
+	const row = "interval_start,interval_end\n2026-12-10 12:00:00 +0000 UTC,2026-12-10 12:59:59 +0000 UTC\n"
+	if err := os.WriteFile(filepath.Join(dirs.Reports.Path, "cm-openshift-node-usage-202612.csv"), []byte(row), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Reading a directory fails with an I/O error instead of a CSV error.
+	if err := os.Mkdir(filepath.Join(dirs.Reports.Path, "cm-openshift-pod-usage-202612.csv"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := (&FilePackager{DirCfg: dirs, FilesAction: MoveFiles}).PackageReports(config); err == nil {
+		t.Fatal("expected a read error")
+	}
+	if files, err := dirs.Reports.GetFiles(); err != nil || len(files) != 2 {
+		t.Fatalf("expected both reports to remain, got %v, %v", files, err)
 	}
 }

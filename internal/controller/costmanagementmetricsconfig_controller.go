@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -642,6 +643,17 @@ func packageFiles(p *packaging.FilePackager, cr *metricscfgv1beta1.MetricsConfig
 	}
 }
 
+// hasReports returns whether the reports directory contains CSV reports. It ignores
+// other files, such as reports that were set aside because they were damaged.
+func hasReports(dirCfg *dirconfig.DirectoryConfig) bool {
+	files, err := dirCfg.Reports.GetFiles()
+	if err != nil {
+		log.Error(err, "failed to read reports directory")
+		return false
+	}
+	return slices.ContainsFunc(files, func(name string) bool { return strings.HasSuffix(name, ".csv") })
+}
+
 func filesToUpload(cr *metricscfgv1beta1.MetricsConfig, dirCfg *dirconfig.DirectoryConfig) ([]string, error) {
 	if !checkCycle(log, *cr.Status.Upload.UploadCycle, cr.Status.Upload.LastSuccessfulUploadTime, "upload") {
 		return nil, nil
@@ -921,10 +933,16 @@ func (r *MetricsConfigReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// after upgrade, package all the files so that the next prometheus query generates a fresh report
 	if newInstall && dirCfg != nil {
 		log.Info("checking for files from an old operator version")
-		files, err := dirCfg.Reports.GetFiles()
-		if err == nil && len(files) > 0 {
+		if hasReports(dirCfg) {
 			log.Info("packaging files from an old operator version")
 			packageFiles(packager, cr)
+			if hasReports(dirCfg) {
+				// New reports may use a different format, so do not collect on top of the old
+				// ones. Keep the previous commit in the status so the next reconcile retries.
+				cr.Status.OperatorCommit = crOriginal.Status.OperatorCommit
+				r.updateStatusAndLogError(ctx, cr)
+				return ctrl.Result{}, fmt.Errorf("package reports from previous operator version: %s", cr.Status.Packaging.PackagingError)
+			}
 			// after packaging files after an upgrade, truncate the start time so we recollect
 			// all of today's data. This ensures that today's report contains any new report changes.
 			startTime = startTime.Truncate(24 * time.Hour)
@@ -983,7 +1001,10 @@ func (r *MetricsConfigReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		}
 	}
 
-	r.initialDataCollection = false
+	if r.initialDataCollection {
+		cr.Status.Prometheus.PreviousDataCollected = true
+		r.initialDataCollection = false
+	}
 	packager.FilesAction = packaging.CopyFiles
 	if endTime.Hour() == HOURS_IN_DAY {
 		// when we've reached the end of the day. move the files so we stop appending to them

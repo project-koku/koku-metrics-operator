@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -578,8 +579,8 @@ func TestGenerateReportsWriteErrors(t *testing.T) {
 		}
 	})
 
-	// A damaged header must stop collection at that report, even when earlier
-	// files have already been written. Preserve both the error and the file.
+	// A read error must stop collection at that report, even when earlier files
+	// have already been written. Reading a directory stands in for an I/O error.
 	for _, tc := range []struct{ prefix, report string }{
 		{nodeFilePrefix, "node"},
 		{podFilePrefix, "pod"},
@@ -594,16 +595,15 @@ func TestGenerateReportsWriteErrors(t *testing.T) {
 			dir := t.TempDir()
 			dirs := &dirconfig.DirectoryConfig{Reports: dirconfig.Directory{Path: dir}}
 			path := filepath.Join(dir, tc.prefix+fakeTimeRange.Start.Format("200601")+".csv")
-			const damaged = `"unterminated header`
-			if err := os.WriteFile(path, []byte(damaged), 0600); err != nil {
+			if err := os.Mkdir(path, 0700); err != nil {
 				t.Fatal(err)
 			}
 			err := GenerateReports(fakeCR.DeepCopy(), dirs, newFixtureCollector(t))
-			if !errors.Is(err, csv.ErrQuote) || !strings.Contains(err.Error(), "failed to write "+tc.report+" report") {
-				t.Fatalf("expected a wrapped CSV error for %s, got %v", tc.report, err)
+			if !errors.Is(err, syscall.EISDIR) || !strings.Contains(err.Error(), "failed to write "+tc.report+" report") {
+				t.Fatalf("expected a wrapped read error for %s, got %v", tc.report, err)
 			}
-			if got, err := os.ReadFile(path); err != nil || string(got) != damaged {
-				t.Fatalf("original report changed: %q, %v", got, err)
+			if isROS := strings.HasPrefix(tc.prefix, "ros-"); errors.Is(err, ErrROSCollection) != isROS {
+				t.Fatalf("only resource optimization failures should be marked as such, got %v", err)
 			}
 		})
 	}

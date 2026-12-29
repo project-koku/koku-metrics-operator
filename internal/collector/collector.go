@@ -40,6 +40,7 @@ var (
 
 	ErrNoData                 = errors.New("no data to collect")
 	ErrROSNoEnabledNamespaces = errors.New("no enabled namespaces for ROS")
+	ErrROSCollection          = errors.New("failed to collect resource optimization metrics")
 )
 
 type mappedCSVStruct map[string]csvStruct
@@ -251,7 +252,7 @@ func GenerateReports(cr *metricscfgv1beta1.MetricsConfig, dirCfg *dirconfig.Dire
 			rosCollector.TimeSeries = &timeRange
 			if err = generateResourceOptimizationReports(log, rosCollector, dirCfg, nodeRows, yearMonth); err != nil {
 				if !errors.Is(err, ErrROSNoEnabledNamespaces) {
-					return err
+					return fmt.Errorf("%w: %w", ErrROSCollection, err)
 				}
 			}
 			start = start.Add(15 * time.Minute)

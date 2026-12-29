@@ -130,6 +130,16 @@ func (dir *Directory) Create() error {
 	return nil
 }
 
+// QuarantineReport renames a damaged report so that collection and packaging can
+// continue without it. The new name does not end in .csv, so the packager ignores
+// it. Only the latest damaged copy of each report is kept, which bounds disk use.
+func QuarantineReport(path string) error {
+	if err := os.Rename(path, path+".invalid"); err != nil {
+		return fmt.Errorf("quarantine report: %w", err)
+	}
+	return nil
+}
+
 func CheckExistsOrRecreate(dirs ...Directory) error {
 	for _, dir := range dirs {
 		if !dir.Exists() {

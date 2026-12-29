@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -133,22 +134,78 @@ func TestClaimlessVolumesSurviveRetry(t *testing.T) {
 	}
 }
 
-func TestFailedReplacementPreservesReport(t *testing.T) {
+func TestDamagedReportIsSetAside(t *testing.T) {
+	pod := newPodRow(&fakeTimeRange)
+	pod.Pod = "example"
+	header := strings.Join(pod.csvHeader(), ",") + "\n"
+	for name, original := range map[string]string{
+		"torn row":           header + strings.Join(pod.csvRow(), ",") + "\n2026-12-01 00",
+		"unterminated quote": header + "\"unterminated",
+		"different header":   "previous,format\nold,row\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "pods.csv")
+			if err := os.WriteFile(path, []byte(original), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := writeReport(dir, "pods.csv", pod, mappedCSVStruct{"pod": pod}); err != nil {
+				t.Fatal(err)
+			}
+			if got, want := readReport(t, path), [][]string{pod.csvHeader(), pod.csvRow()}; !reflect.DeepEqual(got, want) {
+				t.Fatalf("got %v, want %v", got, want)
+			}
+			if got, err := os.ReadFile(path + ".invalid"); err != nil || string(got) != original {
+				t.Fatalf("expected the damaged report to be kept, got %q, %v", got, err)
+			}
+			if files, err := os.ReadDir(dir); err != nil || len(files) != 2 {
+				t.Fatalf("unexpected files: %v, %v", files, err)
+			}
+		})
+	}
+}
+
+func TestUnreadableReportIsNotSetAside(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "pods.csv")
-	pod := newPodRow(&fakeTimeRange)
-	original := strings.Join(pod.csvHeader(), ",") + "\n\"unterminated"
-	if err := os.WriteFile(path, []byte(original), 0600); err != nil {
+	// Reading a directory fails with an I/O error instead of a CSV error.
+	if err := os.Mkdir(path, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeReport(dir, "pods.csv", pod, mappedCSVStruct{"pod": pod}); !errors.Is(err, csv.ErrQuote) {
-		t.Fatalf("expected CSV error, got %v", err)
+	pod := newPodRow(&fakeTimeRange)
+	if err := writeReport(dir, "pods.csv", pod, mappedCSVStruct{"pod": pod}); err == nil || errors.Is(err, errDamagedReport) {
+		t.Fatalf("expected a read error, got %v", err)
 	}
-	if got, err := os.ReadFile(path); err != nil || string(got) != original {
-		t.Fatalf("original changed: %q, %v", got, err)
+	if files, err := os.ReadDir(dir); err != nil || len(files) != 1 || files[0].Name() != "pods.csv" {
+		t.Fatalf("expected the report to stay in place, got %v, %v", files, err)
 	}
-	if files, err := os.ReadDir(dir); err != nil || len(files) != 1 {
-		t.Fatalf("unexpected temporary files: %v, %v", files, err)
+}
+
+func TestStaleTemporaryReportsAreRemoved(t *testing.T) {
+	dir := t.TempDir()
+	// The orphan can belong to a report that is never written again.
+	for _, name := range []string{".nodes-202611.csv-123.tmp", "nodes-202611.csv"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("partial"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pod := newPodRow(&fakeTimeRange)
+	if err := writeReport(dir, "pods.csv", pod, mappedCSVStruct{"pod": pod}); err != nil {
+		t.Fatal(err)
+	}
+	files, err := os.ReadDir(dir)
+	if err != nil || len(files) != 2 || files[0].Name() != "nodes-202611.csv" || files[1].Name() != "pods.csv" {
+		t.Fatalf("expected only the reports to remain, got %v, %v", files, err)
+	}
+}
+
+func TestIsSyncUnsupported(t *testing.T) {
+	for errno, want := range map[syscall.Errno]bool{
+		syscall.EINVAL: true, syscall.ENOTSUP: true, syscall.EIO: false, syscall.ENOSPC: false,
+	} {
+		if got := isSyncUnsupported(&os.PathError{Op: "sync", Path: "reports", Err: errno}); got != want {
+			t.Errorf("%v: got %v, want %v", errno, got, want)
+		}
 	}
 }
 
@@ -190,21 +247,6 @@ func TestWriteIntervalsPropagatesWriteErrors(t *testing.T) {
 				t.Fatalf("expected closed file error, got %v", err)
 			}
 		})
-	}
-}
-
-func TestRejectIncompatibleReportHeader(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "pods.csv")
-	const original = "previous,format\nold,row\n"
-	if err := os.WriteFile(path, []byte(original), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := writeReport(dir, "pods.csv", newPodRow(&fakeTimeRange), nil); err == nil || !strings.Contains(err.Error(), "unexpected report header") {
-		t.Fatalf("expected incompatible header error, got %v", err)
-	}
-	if got, err := os.ReadFile(path); err != nil || string(got) != original {
-		t.Fatalf("original report changed: %q, %v", got, err)
 	}
 }
 

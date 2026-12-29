@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -70,6 +71,8 @@ var (
 
 	// ErrNoReports a "no reports" Error type
 	ErrNoReports = errors.New("reports not found")
+
+	errMissingIntervals = errors.New("missing report interval columns")
 
 	// Set boolean on whether community or certified
 	isCertified bool = false
@@ -329,13 +332,13 @@ func getIndex(array []string, val string) (int, error) {
 func (p *FilePackager) getStartEnd(filePath string) error {
 	csvFile, err := os.Open(filePath)
 	if err != nil {
-		return fmt.Errorf("getStartEnd: error opening file: %v", err)
+		return fmt.Errorf("getStartEnd: error opening file: %w", err)
 	}
 	defer csvFile.Close()
 	csvReader := csv.NewReader(csvFile)
 	csvHeader, err := csvReader.Read()
 	if err != nil {
-		return fmt.Errorf("getStartEnd: error reading file: %v", err)
+		return fmt.Errorf("getStartEnd: error reading file: %w", err)
 	}
 	startIndex, err := getIndex(csvHeader, "interval_start")
 	if err != nil {
@@ -348,7 +351,7 @@ func (p *FilePackager) getStartEnd(filePath string) error {
 	// grab the first line to get the initial interval start
 	firstLine, err := csvReader.Read()
 	if err != nil {
-		return fmt.Errorf("getStartEnd: error reading file: %v", err)
+		return fmt.Errorf("getStartEnd: error reading file: %w", err)
 	}
 	startInterval := firstLine[startIndex]
 	start, err := time.Parse("2006-01-02 15:04:05.999999999 -0700 MST", startInterval)
@@ -358,7 +361,7 @@ func (p *FilePackager) getStartEnd(filePath string) error {
 	// need to grab the last line in the file to get the last interval end
 	lastLine, err := getLastRow(csvReader, firstLine)
 	if err != nil {
-		return fmt.Errorf("getStartEnd: getLastRow: %v", err)
+		return fmt.Errorf("getStartEnd: getLastRow: %w", err)
 	}
 	endInterval := lastLine[endIndex]
 	end, err := time.Parse("2006-01-02 15:04:05.999999999 -0700 MST", endInterval)
@@ -444,8 +447,9 @@ func (p *FilePackager) needSplit(fileList []os.FileInfo) bool {
 	return false
 }
 
-// A successful empty retry can leave a valid CSV header with no data.
-// Only EOF after the header means an empty report.
+// hasReportRows reads the whole report, so that a damaged row anywhere is found
+// before the file is staged. A successful empty retry can leave a valid CSV header
+// with no data. Only EOF after the header means an empty report.
 func hasReportRows(path string) (bool, error) {
 	file, err := os.Open(path)
 	if err != nil {
@@ -453,50 +457,89 @@ func hasReportRows(path string) (bool, error) {
 	}
 	defer file.Close()
 	reader := csv.NewReader(file)
+	reader.ReuseRecord = true
 	header, err := reader.Read()
 	if err != nil {
 		return false, err
 	}
 	if !slices.Contains(header, "interval_start") || !slices.Contains(header, "interval_end") {
-		return false, errors.New("missing report interval columns")
+		return false, errMissingIntervals
 	}
-	_, err = reader.Read()
-	if err == io.EOF {
-		return false, nil
+	for hasRows := false; ; hasRows = true {
+		if _, err := reader.Read(); err == io.EOF {
+			return hasRows, nil
+		} else if err != nil {
+			return false, err
+		}
 	}
-	return err == nil, err
 }
 
-// Inspect reports before moving any of them so a bad CSV cannot strand
-// earlier reports in staging. Prefer pod usage for the manifest range,
+// isDamaged separates malformed contents, which no retry can fix, from I/O errors.
+func isDamaged(err error) bool {
+	var csvErr *csv.ParseError
+	var timeErr *time.ParseError
+	return errors.Is(err, io.EOF) || errors.Is(err, errMissingIntervals) || errors.As(err, &csvErr) || errors.As(err, &timeErr)
+}
+
+// boundsReport picks the report that defines the manifest range. Prefer pod usage,
 // then node usage, then the first populated report (including ROS).
-func (p *FilePackager) inspectReports(entries []os.DirEntry) (map[string]bool, error) {
-	populated := make(map[string]bool)
+func boundsReport(reports map[string]bool) string {
 	var bounds string
+	for _, name := range slices.Sorted(maps.Keys(reports)) {
+		if !reports[name] {
+			continue
+		}
+		if bounds == "" || strings.HasPrefix(name, "cm-openshift-pod-") ||
+			(strings.HasPrefix(name, "cm-openshift-node-") && !strings.HasPrefix(bounds, "cm-openshift-pod-")) {
+			bounds = name
+		}
+	}
+	return bounds
+}
+
+// inspectReports checks the reports before any of them move, and sets damaged ones
+// aside so that they cannot block the rest. The result holds every usable report and
+// whether it has any rows.
+func (p *FilePackager) inspectReports(entries []os.DirEntry) (map[string]bool, error) {
+	reports := make(map[string]bool)
+	quarantine := func(name string, cause error) error {
+		log.Error(cause, "setting aside damaged report", "filename", name)
+		delete(reports, name)
+		return dirconfig.QuarantineReport(filepath.Join(p.DirCfg.Reports.Path, name))
+	}
 	for _, entry := range entries {
 		name := entry.Name()
 		if !strings.HasSuffix(name, ".csv") {
 			continue
 		}
 		hasRows, err := hasReportRows(filepath.Join(p.DirCfg.Reports.Path, name))
-		if err != nil {
-			return nil, fmt.Errorf("read report %s: %w", name, err)
-		}
-		if !hasRows {
+		if err == nil {
+			reports[name] = hasRows
 			continue
 		}
-		populated[name] = true
-		if bounds == "" || strings.HasPrefix(name, "cm-openshift-pod-") ||
-			(strings.HasPrefix(name, "cm-openshift-node-") && !strings.HasPrefix(bounds, "cm-openshift-pod-")) {
-			bounds = name
+		if !isDamaged(err) {
+			return nil, fmt.Errorf("read report %s: %w", name, err)
+		}
+		if err := quarantine(name, err); err != nil {
+			return nil, err
 		}
 	}
-	if bounds != "" {
-		if err := p.getStartEnd(filepath.Join(p.DirCfg.Reports.Path, bounds)); err != nil {
+	for {
+		bounds := boundsReport(reports)
+		if bounds == "" {
+			return reports, nil
+		}
+		err := p.getStartEnd(filepath.Join(p.DirCfg.Reports.Path, bounds))
+		if err == nil {
+			return reports, nil
+		}
+		if !isDamaged(err) {
 			return nil, fmt.Errorf("get report range for %s: %w", bounds, err)
 		}
+		if err := quarantine(bounds, err); err != nil {
+			return nil, err
+		}
 	}
-	return populated, nil
 }
 
 // moveOrCopyFiles moves files from reportsDirectory to stagingDirectory
@@ -513,7 +556,7 @@ func (p *FilePackager) moveOrCopyFiles(cr *metricscfgv1beta1.MetricsConfig) ([]o
 		return nil, ErrNoReports
 	}
 
-	populated, err := p.inspectReports(fileList)
+	reports, err := p.inspectReports(fileList)
 	if err != nil {
 		return nil, err
 	}
@@ -529,7 +572,8 @@ func (p *FilePackager) moveOrCopyFiles(cr *metricscfgv1beta1.MetricsConfig) ([]o
 
 	log.Info("moving or copying report files to staging directory")
 	for _, file := range fileList {
-		if !strings.HasSuffix(file.Name(), ".csv") {
+		hasRows, usable := reports[file.Name()]
+		if !usable {
 			continue
 		}
 
@@ -540,7 +584,7 @@ func (p *FilePackager) moveOrCopyFiles(cr *metricscfgv1beta1.MetricsConfig) ([]o
 			return nil, fmt.Errorf("moveOrCopyFiles: failed to copy/move files: %v", err)
 		}
 
-		if !populated[file.Name()] {
+		if !hasRows {
 			continue
 		}
 		newFile, err := os.Stat(to)

@@ -10,6 +10,7 @@ import (
 	"encoding/csv"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -48,11 +49,16 @@ func (c *progressClient) Status() client.SubResourceWriter { return &c.writer }
 
 type progressWriter struct {
 	client.SubResourceWriter
-	patch func(*metricscfgv1beta1.MetricsConfig, client.Patch) error
+	patch  func(*metricscfgv1beta1.MetricsConfig, client.Patch) error
+	update func(*metricscfgv1beta1.MetricsConfig) error
 }
 
 func (w *progressWriter) Patch(_ context.Context, obj client.Object, patch client.Patch, _ ...client.SubResourcePatchOption) error {
 	return w.patch(obj.(*metricscfgv1beta1.MetricsConfig), patch)
+}
+
+func (w *progressWriter) Update(_ context.Context, obj client.Object, _ ...client.SubResourceUpdateOption) error {
+	return w.update(obj.(*metricscfgv1beta1.MetricsConfig))
 }
 
 func TestQueryProgressConflict(t *testing.T) {
@@ -193,9 +199,11 @@ func TestCostReportRetryAfterROSFailure(t *testing.T) {
 	ts := promv1.Range{Start: start, End: start.Add(time.Hour - time.Second), Step: time.Minute}
 	// Cost reports are already on disk when the workload join fails. A later
 	// reconcile can revisit the same hour with different Prometheus samples.
-	for i, want := range []string{"60.000000", "120.000000", "180.000000"} {
+	// Fail more often than the retry limit for cost collection.
+	for i := range 8 {
+		want := fmt.Sprintf("%d.000000", 60*(i+1))
 		prom.usage = model.SampleValue(i + 1)
-		prom.failWorkload = i < 2
+		prom.failWorkload = i < 7
 		err := collectPromStats(r, cr, dirs, ts)
 		checkPodUsage(t, dirs, want)
 		if prom.failWorkload {
@@ -247,7 +255,9 @@ func checkPodUsage(t *testing.T, dirs *dirconfig.DirectoryConfig, want string) {
 	}
 }
 
-func TestReconcileAfterQueryStatusFailure(t *testing.T) {
+// setupReconcile isolates the package state used by Reconcile. The current hour is 13:00.
+func setupReconcile(t *testing.T, prom collector.PrometheusConnection) (*progressClient, ctrl.Request) {
+	t.Helper()
 	oldDirs, oldNow, oldRetention, oldTracker := dirCfg, now, retentionPeriod, retryTracker
 	oldCommit := GitCommit
 	GitCommit = "test"
@@ -263,7 +273,6 @@ func TestReconcileAfterQueryStatusFailure(t *testing.T) {
 	}
 	now = func() time.Time { return time.Date(2026, 12, 10, 13, 0, 0, 0, time.UTC) }
 	retentionPeriod, retryTracker = fourteenDayDuration, make(map[time.Time]int)
-	prom := &retryPrometheus{usage: 1}
 	promCfgSetter = func(*metricscfgv1beta1.PrometheusSpec, *collector.PrometheusCollector) error { return nil }
 	promConnSetter = func(c *collector.PrometheusCollector) error { c.PromConn = prom; return nil }
 	promConnTester = func(*collector.PrometheusCollector) error { return nil }
@@ -274,7 +283,12 @@ func TestReconcileAfterQueryStatusFailure(t *testing.T) {
 	cr.Spec.Upload.UploadCycle = &cycle
 	cr.Spec.Packaging = metricscfgv1beta1.PackagingSpec{MaxSize: 100, MaxReports: 30}
 	cr.Spec.PrometheusConfig.DisableMetricsCollectionCostManagement = &falseDef
-	c := &progressClient{current: cr}
+	return &progressClient{current: cr}, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cr)}
+}
+
+func TestReconcileAfterQueryStatusFailure(t *testing.T) {
+	prom := &retryPrometheus{usage: 1}
+	c, req := setupReconcile(t, prom)
 	failure := errors.New("status unavailable")
 	attempts := 0
 	c.writer.patch = func(obj *metricscfgv1beta1.MetricsConfig, patch client.Patch) error {
@@ -303,7 +317,6 @@ func TestReconcileAfterQueryStatusFailure(t *testing.T) {
 		return nil
 	}
 	r := &MetricsConfigReconciler{Client: c, apiReader: c}
-	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cr)}
 	if _, err := r.Reconcile(t.Context(), req); !errors.Is(err, failure) {
 		t.Fatalf("expected status failure, got %v", err)
 	}
@@ -315,5 +328,110 @@ func TestReconcileAfterQueryStatusFailure(t *testing.T) {
 	checkPodUsage(t, dirCfg, "120.000000")
 	if attempts != 3 || len(c.current.Status.Packaging.PackagedFiles) != 1 {
 		t.Fatalf("expected checkpoint and final packaged status, got %d attempts, %v", attempts, c.current.Status.Packaging)
+	}
+}
+
+// backfillPrometheus has no data for one hour and records every hour queried.
+type backfillPrometheus struct {
+	retryPrometheus
+	empty   time.Time
+	queried []time.Time
+}
+
+func (p *backfillPrometheus) QueryRange(ctx context.Context, query string, r promv1.Range, opts ...promv1.Option) (model.Value, promv1.Warnings, error) {
+	if query == collector.QueryMap["cost:node_capacity_cpu_cores"] {
+		p.queried = append(p.queried, r.Start)
+	}
+	if r.Start.Equal(p.empty) {
+		return model.Matrix{}, nil, nil
+	}
+	return p.retryPrometheus.QueryRange(ctx, query, r, opts...)
+}
+
+func TestInitialCollectionResumesAfterRestart(t *testing.T) {
+	first := time.Date(2026, 12, 7, 0, 0, 0, 0, time.UTC)
+	skipped := first.AddDate(0, 0, 2)
+	for _, tc := range []struct {
+		name          string
+		interruptedAt time.Time
+		resumeAt      time.Time
+	}{
+		{"during a day", first.Add(29 * time.Hour), first.AddDate(0, 0, 1)},
+		{"after skipping a day", skipped, skipped},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prom := &backfillPrometheus{retryPrometheus: retryPrometheus{usage: 1}, empty: skipped}
+			c, req := setupReconcile(t, prom)
+			retentionPeriod = 72 * time.Hour
+			c.current.Spec.PrometheusConfig.CollectPreviousData = &trueDef
+			stopped, interrupted := errors.New("operator stopped"), false
+			c.writer.patch = func(obj *metricscfgv1beta1.MetricsConfig, _ client.Patch) error {
+				if interrupted {
+					return stopped
+				}
+				c.current = obj.DeepCopy()
+				interrupted = obj.Status.Prometheus.LastQuerySuccessTime.Time.Equal(tc.interruptedAt)
+				return nil
+			}
+			if _, err := (&MetricsConfigReconciler{Client: c, apiReader: c}).Reconcile(t.Context(), req); !errors.Is(err, stopped) {
+				t.Fatalf("expected an interrupted collection, got %v", err)
+			}
+			if c.current.Status.Prometheus.PreviousDataCollected {
+				t.Fatal("collection must not be marked complete when interrupted")
+			}
+
+			interrupted, tc.interruptedAt = false, time.Time{}
+			prom.queried = nil
+			retryTracker = make(map[time.Time]int)
+			if _, err := (&MetricsConfigReconciler{Client: c, apiReader: c}).Reconcile(t.Context(), req); err != nil {
+				t.Fatal(err)
+			}
+			if len(prom.queried) == 0 || !prom.queried[0].Equal(tc.resumeAt) {
+				t.Fatalf("expected to resume at %v, got %v", tc.resumeAt, prom.queried)
+			}
+			for _, hour := range prom.queried {
+				if hour.After(skipped) && hour.Before(skipped.AddDate(0, 0, 1)) {
+					t.Fatalf("collected %v from a day without data for its first hour", hour)
+				}
+			}
+			status := c.current.Status.Prometheus
+			if !status.PreviousDataCollected || !status.LastQuerySuccessTime.Time.Equal(now().Add(-time.Hour)) {
+				t.Fatalf("expected a completed collection, got %+v", status)
+			}
+		})
+	}
+}
+
+func TestUpgradeWaitsForOldReports(t *testing.T) {
+	prom := &backfillPrometheus{retryPrometheus: retryPrometheus{usage: 1}}
+	c, req := setupReconcile(t, prom)
+	c.current.Status.OperatorCommit = "previous"
+	c.current.Status.Prometheus.LastQuerySuccessTime = metav1.NewTime(now().Add(-2 * time.Hour))
+	save := func(obj *metricscfgv1beta1.MetricsConfig) error {
+		c.current = obj.DeepCopy()
+		return nil
+	}
+	c.writer.update = save
+	c.writer.patch = func(obj *metricscfgv1beta1.MetricsConfig, _ client.Patch) error { return save(obj) }
+	// A directory cannot be read as a report, which stands in for an I/O error.
+	unreadable := filepath.Join(dirCfg.Reports.Path, "cm-openshift-pod-usage-202612.csv")
+	if err := os.Mkdir(unreadable, 0700); err != nil {
+		t.Fatal(err)
+	}
+	r := &MetricsConfigReconciler{Client: c, apiReader: c}
+	if _, err := r.Reconcile(t.Context(), req); err == nil {
+		t.Fatal("expected a packaging error")
+	}
+	if len(prom.queried) != 0 || c.current.Status.OperatorCommit != "previous" || c.current.Status.Packaging.PackagingError == "" {
+		t.Fatalf("expected no collection and a retry, got queries %v, status %+v", prom.queried, c.current.Status)
+	}
+	if err := os.Remove(unreadable); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	if len(prom.queried) == 0 || c.current.Status.OperatorCommit != GitCommit {
+		t.Fatalf("expected collection after recovery, got queries %v, commit %s", prom.queried, c.current.Status.OperatorCommit)
 	}
 }

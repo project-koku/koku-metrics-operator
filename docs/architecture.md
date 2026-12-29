@@ -161,8 +161,11 @@ GenerateReports(cr *MetricsConfig, dirCfg *DirectoryConfig, collector *Prometheu
    - `cm-openshift-nvidia-gpu-usage-*.csv`
    - `ros-openshift-container-*.csv`
    - `ros-openshift-namespace-*.csv`
-4. Replace the interval in each CSV in `data/`. Cost reports use one-hour intervals and resource optimization reports use 15-minute intervals. The writer streams other intervals in order, renames a synced temporary file over the original, and syncs the containing directory. A retry replaces the entire interval even if values or the set of resources changed.
+4. Replace the interval in each CSV in `data/`. Cost reports use one-hour intervals and resource optimization reports use 15-minute intervals. The writer streams other intervals in order, renames a synced temporary file over the original, and syncs the containing directory. A retry replaces the entire interval even if values or the set of resources changed. A report that cannot be parsed, or whose header does not match, is renamed to `<name>.csv.invalid` and a new report is started. Temporary files left by an interrupted rewrite are removed before the next one.
 5. After each completed hour, save `LastQuerySuccessTime` before packaging or upload. On a status conflict, the controller reads the current resource version and retries the patch. If saving fails, reconciliation stops and leaves the CSVs available for retry.
+6. An hour that fails in cost collection is attempted up to five times. Resource optimization failures do not count toward that limit.
+7. `PreviousDataCollected` is set when the initial collection finishes. If the operator restarts before that, it resumes from midnight of the interrupted day and keeps the initial collection rules: package every 96 hours and skip days without data for their first hour.
+8. After an upgrade, existing reports are packaged before new collection starts. If they cannot be packaged, reconciliation returns an error and tries again.
 
 ### 4. Storage Management
 
@@ -194,6 +197,7 @@ Manages local filesystem for reports.
 Compresses reports into tar.gz archives for upload.
 
 **FilePackager:**
+- Renames damaged CSVs to `<name>.csv.invalid`, logs an error, and packages the remaining reports. Only the latest damaged copy of each report is kept.
 - Omits header-only CSVs after an empty retry. If every report is empty, packaging produces no archive.
 - Reads the manifest interval from a populated pod report, falling back to node usage and then the first populated report in the batch.
 - Bundles multiple CSV files into a single archive
