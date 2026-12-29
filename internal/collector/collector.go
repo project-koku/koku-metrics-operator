@@ -240,14 +240,15 @@ func GenerateReports(cr *metricscfgv1beta1.MetricsConfig, dirCfg *dirconfig.Dire
 			ContextTimeout:     c.ContextTimeout,
 			serviceaccountPath: c.serviceaccountPath,
 		}
-		timeRange := c.TimeSeries
+		// Keep the original hour intact when a collection is retried.
+		timeRange := *c.TimeSeries
 		start := timeRange.Start.Add(1 * time.Second)
 		end := start.Add(14*time.Minute + 59*time.Second)
 		var err error
 		for i := 1; i < 5; i++ {
 			timeRange.Start = start
 			timeRange.End = end
-			rosCollector.TimeSeries = timeRange
+			rosCollector.TimeSeries = &timeRange
 			if err = generateResourceOptimizationReports(log, rosCollector, dirCfg, nodeRows, yearMonth); err != nil {
 				if !errors.Is(err, ErrROSNoEnabledNamespaces) {
 					return err
@@ -305,21 +306,10 @@ func generateCostManagementReports(log gologr.Logger, c *PrometheusCollector, di
 // generateCostNodeMetricsReport generates the report for node metrics.
 func generateCostNodeMetricsReport(log gologr.Logger, c *PrometheusCollector, dirCfg *dirconfig.DirectoryConfig, nodeRows mappedCSVStruct, yearMonth string) error {
 	log.Info("querying for node metrics")
-	emptyNodeRow := newNodeRow(c.TimeSeries)
-	nodeReport := report{
-		file: &file{
-			name: nodeFilePrefix + yearMonth + ".csv",
-			path: dirCfg.Reports.Path,
-		},
-		data: &data{
-			queryData: nodeRows,
-			headers:   emptyNodeRow.csvHeader(),
-			prefix:    emptyNodeRow.dateTimes.string(),
-		},
-	}
-	log.WithName("writeResults").Info("writing node results to file", "filename", nodeReport.file.getName())
-	if err := nodeReport.writeReport(); err != nil {
-		return fmt.Errorf("failed to write node report: %v", err)
+	filename := nodeFilePrefix + yearMonth + ".csv"
+	log.WithName("writeResults").Info("writing node results to file", "filename", filename)
+	if err := writeReport(dirCfg.Reports.Path, filename, newNodeRow(c.TimeSeries), nodeRows); err != nil {
+		return fmt.Errorf("failed to write node report: %w", err)
 	}
 
 	return nil
@@ -341,22 +331,10 @@ func generateCostNamespaceMetricsReport(log gologr.Logger, c *PrometheusCollecto
 		}
 	}
 
-	emptyNamespaceRow := newNamespaceRow(c.TimeSeries)
-	namespaceReport := report{
-		file: &file{
-			name: namespaceFilePrefix + yearMonth + ".csv",
-			path: dirCfg.Reports.Path,
-		},
-		data: &data{
-			queryData: namespaceRows,
-			headers:   emptyNamespaceRow.csvHeader(),
-			prefix:    emptyNamespaceRow.dateTimes.string(),
-		},
-	}
-
-	log.WithName("writeResults").Info("writing cost namespace results to file", "filename", namespaceReport.file.getName())
-	if err := namespaceReport.writeReport(); err != nil {
-		return fmt.Errorf("failed to write cost namespace report: %v", err)
+	filename := namespaceFilePrefix + yearMonth + ".csv"
+	log.WithName("writeResults").Info("writing cost namespace results to file", "filename", filename)
+	if err := writeReport(dirCfg.Reports.Path, filename, newNamespaceRow(c.TimeSeries), namespaceRows); err != nil {
+		return fmt.Errorf("failed to write cost namespace report: %w", err)
 	}
 	return nil
 }
@@ -385,22 +363,10 @@ func generateCostPodMetricsReport(log gologr.Logger, c *PrometheusCollector, dir
 		}
 	}
 
-	emptyPodRow := newPodRow(c.TimeSeries)
-	podReport := report{
-		file: &file{
-			name: podFilePrefix + yearMonth + ".csv",
-			path: dirCfg.Reports.Path,
-		},
-		data: &data{
-			queryData: podRows,
-			headers:   emptyPodRow.csvHeader(),
-			prefix:    emptyPodRow.dateTimes.string(),
-		},
-	}
-
-	log.WithName("writeResults").Info("writing pod results to file", "filename", podReport.file.getName())
-	if err := podReport.writeReport(); err != nil {
-		return fmt.Errorf("failed to write pod report: %v", err)
+	filename := podFilePrefix + yearMonth + ".csv"
+	log.WithName("writeResults").Info("writing pod results to file", "filename", filename)
+	if err := writeReport(dirCfg.Reports.Path, filename, newPodRow(c.TimeSeries), podRows); err != nil {
+		return fmt.Errorf("failed to write pod report: %w", err)
 	}
 
 	return nil
@@ -422,22 +388,10 @@ func generateCostStorageMetricsReport(log gologr.Logger, c *PrometheusCollector,
 		}
 	}
 
-	emptyVolRow := newStorageRow(c.TimeSeries)
-	volReport := report{
-		file: &file{
-			name: volFilePrefix + yearMonth + ".csv",
-			path: dirCfg.Reports.Path,
-		},
-		data: &data{
-			queryData: volRows,
-			headers:   emptyVolRow.csvHeader(),
-			prefix:    emptyVolRow.dateTimes.string(),
-		},
-	}
-
-	log.WithName("writeResults").Info("writing storage results to file", "filename", volReport.file.getName())
-	if err := volReport.writeReport(); err != nil {
-		return fmt.Errorf("failed to write storage report: %v", err)
+	filename := volFilePrefix + yearMonth + ".csv"
+	log.WithName("writeResults").Info("writing storage results to file", "filename", filename)
+	if err := writeReport(dirCfg.Reports.Path, filename, newStorageRow(c.TimeSeries), volRows); err != nil {
+		return fmt.Errorf("failed to write storage report: %w", err)
 	}
 
 	return nil
@@ -462,22 +416,10 @@ func generateCostVMMetricsReport(log gologr.Logger, c *PrometheusCollector, dirC
 		}
 	}
 
-	emptyVmRow := newVMRow(c.TimeSeries)
-	virtualMachineReport := report{
-		file: &file{
-			name: vmFilePrefix + yearMonth + ".csv",
-			path: dirCfg.Reports.Path,
-		},
-		data: &data{
-			queryData: virtualMachineRows,
-			headers:   emptyVmRow.csvHeader(),
-			prefix:    emptyVmRow.dateTimes.string(),
-		},
-	}
-
-	log.WithName("writeResults").Info("writing cost vm results to file", "filename", virtualMachineReport.file.getName())
-	if err := virtualMachineReport.writeReport(); err != nil {
-		return fmt.Errorf("failed to write cost vm report: %v", err)
+	filename := vmFilePrefix + yearMonth + ".csv"
+	log.WithName("writeResults").Info("writing cost vm results to file", "filename", filename)
+	if err := writeReport(dirCfg.Reports.Path, filename, newVMRow(c.TimeSeries), virtualMachineRows); err != nil {
+		return fmt.Errorf("failed to write cost vm report: %w", err)
 	}
 
 	return nil
@@ -552,22 +494,10 @@ func generateCostNvidiaGpuMetricsReport(log gologr.Logger, c *PrometheusCollecto
 			return err
 		}
 	}
-	emptyNvidiaGpuRow := newNvidiaGpuRow(c.TimeSeries)
-	nvidiaGpuReport := report{
-		file: &file{
-			name: nvidiaGpuFilePrefix + yearMonth + ".csv",
-			path: dirCfg.Reports.Path,
-		},
-		data: &data{
-			queryData: nvidiaGpuRows,
-			headers:   emptyNvidiaGpuRow.csvHeader(),
-			prefix:    emptyNvidiaGpuRow.dateTimes.string(),
-		},
-	}
-
-	log.WithName("writeResults").Info("writing cost nvidia gpu results to file", "filename", nvidiaGpuReport.file.getName())
-	if err := nvidiaGpuReport.writeReport(); err != nil {
-		return fmt.Errorf("failed to write cost nvidia gpu report: %v", err)
+	filename := nvidiaGpuFilePrefix + yearMonth + ".csv"
+	log.WithName("writeResults").Info("writing cost nvidia gpu results to file", "filename", filename)
+	if err := writeReport(dirCfg.Reports.Path, filename, newNvidiaGpuRow(c.TimeSeries), nvidiaGpuRows); err != nil {
+		return fmt.Errorf("failed to write cost nvidia gpu report: %w", err)
 	}
 	return nil
 }
@@ -604,21 +534,10 @@ func generateResourceOptimizationReports(log gologr.Logger, c *PrometheusCollect
 			}
 		}
 	}
-	emptyROSRow := newROSContainerRow(c.TimeSeries)
-	rosReport := report{
-		file: &file{
-			name: rosContainerFilePrefix + yearMonth + ".csv",
-			path: dirCfg.Reports.Path,
-		},
-		data: &data{
-			queryData: rosRows,
-			headers:   emptyROSRow.csvHeader(),
-			prefix:    emptyROSRow.dateTimes.string(),
-		},
-	}
-	log.WithName("writeResults").Info("writing resource-optimization container results to file", "filename", rosReport.file.getName())
-	if err := rosReport.writeReport(); err != nil {
-		return fmt.Errorf("failed to write resource-optimization container report: %v", err)
+	filename := rosContainerFilePrefix + yearMonth + ".csv"
+	log.WithName("writeResults").Info("writing resource-optimization container results to file", "filename", filename)
+	if err := writeReport(dirCfg.Reports.Path, filename, newROSContainerRow(c.TimeSeries), rosRows); err != nil {
+		return fmt.Errorf("failed to write resource-optimization container report: %w", err)
 	}
 
 	//resource optimization namespace reports
@@ -636,21 +555,10 @@ func generateResourceOptimizationReports(log gologr.Logger, c *PrometheusCollect
 			return err
 		}
 	}
-	emptyROSNamespaceRow := newROSNamespaceRow(c.TimeSeries)
-	rosNamespaceReport := report{
-		file: &file{
-			name: rosNamespaceFilePrefix + yearMonth + ".csv",
-			path: dirCfg.Reports.Path,
-		},
-		data: &data{
-			queryData: rosNamespaceRows,
-			headers:   emptyROSNamespaceRow.csvHeader(),
-			prefix:    emptyROSNamespaceRow.dateTimes.string(),
-		},
-	}
-	log.WithName("writeResults").Info("writing resource-optimization namespace results to file", "filename", rosNamespaceReport.file.getName())
-	if err := rosNamespaceReport.writeReport(); err != nil {
-		return fmt.Errorf("failed to write resource-optimization namespace report: %v", err)
+	filename = rosNamespaceFilePrefix + yearMonth + ".csv"
+	log.WithName("writeResults").Info("writing resource-optimization namespace results to file", "filename", filename)
+	if err := writeReport(dirCfg.Reports.Path, filename, newROSNamespaceRow(c.TimeSeries), rosNamespaceRows); err != nil {
+		return fmt.Errorf("failed to write resource-optimization namespace report: %w", err)
 	}
 
 	return nil

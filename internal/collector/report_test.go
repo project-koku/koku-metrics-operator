@@ -1,14 +1,16 @@
 package collector
 
 import (
+	"encoding/csv"
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 
-	"github.com/project-koku/koku-metrics-operator/internal/strset"
+	promv1 "github.com/prometheus/client_golang/api/prometheus/v1"
 )
 
 var (
@@ -16,344 +18,185 @@ var (
 	errTest       = errors.New("test error")
 )
 
-type badReader struct{}
-
-func (badReader) Read(p []byte) (n int, err error) {
-	return 0, errors.New("Read error")
-}
-
-type fakeCSVstruct struct{}
-
-func (f fakeCSVstruct) csvHeader() []string { return []string{"fake-header", "fake-header2"} }
-func (f fakeCSVstruct) csvRow() []string    { return []string{"fake-row", "fake-row2"} }
-func (f fakeCSVstruct) string() string      { return strings.Join(f.csvRow(), ",") }
-
-type fakeFile struct {
-	file      *os.File
-	created   bool
-	createErr error
-}
-
-func (f *fakeFile) getOrCreateFile() (*os.File, bool, error) {
-	return f.file, f.created, f.createErr
-}
-func (f *fakeFile) getName() string {
-	return "this is a fake file"
-}
-
-type fakeData struct {
-	writeErr error
-	prefix   string
-}
-
-func (f *fakeData) getPrefix() string {
-	return f.prefix
-}
-
-func (f *fakeData) writeToFile(w io.Writer, s *strset.Set, b bool) error {
-	return f.writeErr
-}
-
-func getTempFile(t *testing.T, mode os.FileMode, dir string) *os.File {
-	tempFile, err := os.CreateTemp(dir, "temp-file-")
+func readReport(t *testing.T, path string) [][]string {
+	t.Helper()
+	f, err := os.Open(path)
 	if err != nil {
-		t.Fatalf("Failed to create temp file.")
+		t.Fatal(err)
 	}
-	if err := os.Chmod(tempFile.Name(), mode); err != nil {
-		t.Fatalf("Failed to change permissions of temp file.")
-	}
-	return tempFile
-}
-
-func getTempDir(t *testing.T, mode os.FileMode, dir, pattern string) string {
-	tempDir, err := os.MkdirTemp(dir, pattern)
+	defer f.Close()
+	records, err := csv.NewReader(f).ReadAll()
 	if err != nil {
-		t.Fatalf("Failed to create temp folder.")
+		t.Fatal(err)
 	}
-	if err := os.Chmod(tempDir, mode); err != nil {
-		t.Fatalf("Failed to change permissions of temp file.")
-	}
-	return tempDir
+	return records
 }
 
-func TestWriteReport(t *testing.T) {
-	tempDir := getTempDir(t, os.ModePerm, "./test_files", "test-dir-*")
-	tempBadFile := getTempFile(t, 0777, tempDir)
-	tempBadFile.Close()
-	defer os.RemoveAll(tempDir)
-
-	writeReportTests := []struct {
-		name   string
-		report *report
-		want   error
-	}{
-		{
-			name: "successful write",
-			report: &report{
-				file: &fakeFile{
-					file:      getTempFile(t, 0777, tempDir),
-					created:   false,
-					createErr: nil,
-				},
-				data: &fakeData{writeErr: nil},
-			},
-			want: nil,
-		},
-		{
-			name: "failed to create file",
-			report: &report{
-				file: &fakeFile{
-					file:      nil,
-					created:   false,
-					createErr: errTest,
-				},
-				data: &fakeData{writeErr: nil},
-			},
-			want: errTest,
-		},
-		{
-			name: "failed to read file",
-			report: &report{
-				file: &fakeFile{
-					file:      tempBadFile,
-					created:   false,
-					createErr: nil,
-				},
-				data: &fakeData{writeErr: nil},
-			},
-			want: errTest,
-		},
-		{
-			name: "failed to write to file",
-			report: &report{
-				file: &fakeFile{
-					file:      getTempFile(t, 0777, tempDir),
-					created:   false,
-					createErr: nil,
-				},
-				data: &fakeData{writeErr: errTest},
-			},
-			want: errTest,
-		},
-	}
-	for _, tt := range writeReportTests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := tt.report.writeReport()
-			if tt.want != nil && got == nil {
-				t.Errorf("%s got %v want error", tt.name, got)
-			}
-			if tt.want == nil && got != nil {
-				t.Errorf("%s got %v want %v", tt.name, got, tt.want)
-			}
-		})
-	}
-}
-
-func TestGetOrCreateFile(t *testing.T) {
-	tempDir := getTempDir(t, os.ModePerm, "./test_files", "test-dir-*")
-	defer os.RemoveAll(tempDir)
-
-	tempDirNoPerm := getTempDir(t, os.ModeDir, "./test_files", "test-dir-*")
-	defer os.RemoveAll(tempDirNoPerm)
-
-	tempFileNoPerm := getTempFile(t, 0000, tempDir)
-
-	getOrCreateTests := []struct {
-		name          string
-		report        *file
-		wantedFile    string
-		wantedCreated bool
-		err           error
-	}{
-		{
-			name: "get existing file",
-			report: &file{
-				name: "single-line.csv",
-				path: "./test_files",
-			},
-			wantedFile:    "test_files/single-line.csv",
-			wantedCreated: false,
-			err:           nil,
-		},
-		{
-			name: "create new file",
-			report: &file{
-				name: "file-to-create.csv",
-				path: tempDir,
-			},
-			wantedFile:    filepath.Join(tempDir, "file-to-create.csv"),
-			wantedCreated: true,
-			err:           nil,
-		},
-		{
-			name: "create directory in directory with no permissions",
-			report: &file{
-				name: "file-to-create.csv",
-				path: filepath.Join(tempDir, "new-dir"),
-			},
-			wantedFile:    filepath.Join(tempDir, "new-dir", "file-to-create.csv"),
-			wantedCreated: true,
-			err:           nil,
-		},
-		{
-			name: "create file in directory with no permissions",
-			report: &file{
-				name: "file-to-create.csv",
-				path: tempDirNoPerm,
-			},
-			wantedFile:    "",
-			wantedCreated: false,
-			err:           errTest,
-		},
-		{
-			name: "existing file with no permissions",
-			report: &file{
-				name: tempFileNoPerm.Name(),
-				path: tempDir,
-			},
-			wantedFile:    "",
-			wantedCreated: true,
-			err:           errTest,
-		},
-	}
-	for _, tt := range getOrCreateTests {
-		t.Run(tt.name, func(t *testing.T) {
-			file, created, err := tt.report.getOrCreateFile()
-			if tt.err == nil && err != nil {
-				t.Errorf("%s got unexpected error: %v", tt.name, err)
-			}
-			if tt.err != nil && err == nil {
-				t.Errorf("%s did not error as expected", tt.name)
-			}
-			if tt.wantedFile != "" && file.Name() != tt.wantedFile {
-				t.Errorf("%s got file name %s wanted %s", tt.name, file.Name(), tt.wantedFile)
-			}
-			if tt.wantedCreated != created {
-				t.Errorf("%s got %t wanted %t", tt.name, created, tt.wantedCreated)
-			}
-		})
-	}
-}
-
-func TestWriteToFile(t *testing.T) {
-	fakeQueryData := mappedCSVStruct{}
-	fakeQueryData["fake"] = fakeCSVstruct{}
-
-	builder := &strings.Builder{}
-
-	writeToFileTests := []struct {
+func TestReplaceReportInterval(t *testing.T) {
+	for _, tc := range []struct {
 		name     string
-		report   *data
-		set      *strset.Set
-		writer   io.Writer
-		created  bool
-		expected string
-		err      error
+		duration time.Duration
+		row      func(*promv1.Range, string) csvStruct
 	}{
-		{
-			name:     "write header to writer",
-			report:   &data{headers: []string{"header1"}},
-			set:      strset.NewSet(),
-			writer:   builder,
-			created:  true,
-			expected: "header1\n",
-			err:      nil,
-		},
-		{
-			name: "write headers and fake data to writer",
-			report: &data{
-				headers:   fakeCSVstruct{}.csvHeader(),
-				queryData: fakeQueryData,
-			},
-			set:      strset.NewSet(),
-			writer:   builder,
-			created:  true,
-			expected: "header1\nfake-header,fake-header2\nfake-row,fake-row2\n",
-			err:      nil,
-		},
-		{
-			name: "write fake data to writer",
-			report: &data{
-				headers:   fakeCSVstruct{}.csvHeader(),
-				queryData: fakeQueryData,
-			},
-			set:      strset.NewSet(),
-			writer:   builder,
-			created:  false,
-			expected: "header1\nfake-header,fake-header2\nfake-row,fake-row2\nfake-row,fake-row2\n",
-			err:      nil,
-		},
-	}
-	for _, tt := range writeToFileTests {
-		t.Run(tt.name, func(t *testing.T) {
-			err := tt.report.writeToFile(tt.writer, tt.set, tt.created)
-			if err != nil && tt.err == nil {
-				t.Errorf("%s got unexpected error: %v", tt.name, err)
+		{"pod", time.Hour, func(ts *promv1.Range, v string) csvStruct {
+			row := newPodRow(ts)
+			row.Pod = "example"
+			row.ModeCapacityCPUCoreSeconds = v
+			return row
+		}},
+		{"node", time.Hour, func(ts *promv1.Range, v string) csvStruct {
+			row := newNodeRow(ts)
+			row.NodeLabels = "label=\"quoted,\n" + v + "\""
+			return row
+		}},
+		{"storage", time.Hour, func(ts *promv1.Range, v string) csvStruct {
+			row := newStorageRow(ts)
+			row.PersistentVolumeClaimUsageByteSeconds = v
+			return row
+		}},
+		{"namespace", time.Hour, func(ts *promv1.Range, v string) csvStruct {
+			row := newNamespaceRow(ts)
+			row.NamespaceLabels = v
+			return row
+		}},
+		{"vm", time.Hour, func(ts *promv1.Range, v string) csvStruct {
+			row := newVMRow(ts)
+			row.DiskAllocatedSizeBytes = v
+			return row
+		}},
+		{"gpu", time.Hour, func(ts *promv1.Range, v string) csvStruct {
+			row := newNvidiaGpuRow(ts)
+			row.GpuPodUtilization = v
+			return row
+		}},
+		{"ros-container", 15 * time.Minute, func(ts *promv1.Range, v string) csvStruct {
+			row := newROSContainerRow(ts)
+			row.CPUUsageContainerAvg = v
+			return row
+		}},
+		{"ros-namespace", 15 * time.Minute, func(ts *promv1.Range, v string) csvStruct {
+			row := newROSNamespaceRow(ts)
+			row.CPUUsageAvg = v
+			return row
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "reports")
+			ts := fakeTimeRange
+			if tc.duration == 15*time.Minute {
+				ts.Start = ts.Start.Add(time.Second)
 			}
-			if tt.err != nil && err == nil {
-				t.Errorf("%s got %v error", tt.name, err)
-			}
-			if tt.expected != "" && builder.String() != tt.expected {
-				t.Errorf("%s got %s want %s", tt.name, builder, tt.expected)
-			}
-		})
-	}
-}
+			ts.End = ts.Start.Add(tc.duration - time.Second)
+			old := tc.row(&ts, "56640")
+			updated := tc.row(&ts, "57600")
+			ts.Start, ts.End = ts.Start.Add(tc.duration), ts.End.Add(tc.duration)
+			other := tc.row(&ts, "unchanged")
 
-func TestReadCSV(t *testing.T) {
-	testHeaders := "report_period_start,report_period_end,interval_start,interval_end,node\n"
-	testRow := "2020-11-01 00:00:00 +0000 UTC,2020-12-01 00:00:00 +0000 UTC,2020-11-06 15:00:00 +0000 UTC,2020-11-06 15:59:59 +0000 UTC,ip-10-0-208-111.us-east-2.compute.internal,openshift-machine-config-operator"
-	testSet := strset.NewSet()
-	testSet.Add(testRow)
-
-	readCSVTests := []struct {
-		name       string
-		handle     io.Reader
-		set        *strset.Set
-		prefix     string
-		wantedKeys []string
-		err        error
-	}{
-		{
-			name:       "read file success without matching prefix",
-			handle:     strings.NewReader("These are the headers\nThis is a test string"),
-			set:        strset.NewSet(),
-			prefix:     "Not matching",
-			wantedKeys: []string{},
-		},
-		{
-			name:       "read file success with matching prefix",
-			handle:     strings.NewReader(testHeaders + testRow),
-			set:        strset.NewSet(),
-			prefix:     "2020-11-01 00:00:00 +0000 UTC,2020-12-01 00:00:00 +0000 UTC,2020-11-06 15:00:00 +0000 UTC,2020-11-06 15:59:59 +0000 UTC",
-			wantedKeys: []string{testRow},
-		},
-		{
-			name:       "scanner error",
-			handle:     badReader{},
-			set:        strset.NewSet(),
-			prefix:     "",
-			wantedKeys: []string{},
-			err:        errTest,
-		},
-	}
-	for _, tt := range readCSVTests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, err := readCSV(tt.handle, tt.set, tt.prefix)
-			if tt.err == nil && err != nil {
-				t.Errorf("%s got unexpected error: %v", tt.name, err)
-			}
-			if tt.err != nil && err == nil {
-				t.Errorf("%s got `%v` error, wanted error", tt.name, err)
-			}
-			if got.Len() != len(tt.wantedKeys) {
-				t.Errorf("%s lengths not equal, got %v, want %v", tt.name, got, len(tt.wantedKeys))
-			}
-			for _, key := range tt.wantedKeys {
-				if !got.Contains(key) {
-					t.Errorf("%s does not contain wanted key: %s", tt.name, key)
+			write := func(template csvStruct, rows mappedCSVStruct) {
+				t.Helper()
+				if err := writeReport(dir, "report.csv", template, rows); err != nil {
+					t.Fatal(err)
 				}
 			}
+			write(old, mappedCSVStruct{"resource": old, "removed": old})
+			write(other, mappedCSVStruct{"other": other})
+			for range 2 {
+				write(updated, mappedCSVStruct{"resource": updated})
+				want := [][]string{updated.csvHeader(), updated.csvRow(), other.csvRow()}
+				if got := readReport(t, filepath.Join(dir, "report.csv")); !reflect.DeepEqual(got, want) {
+					t.Fatalf("got %v, want %v", got, want)
+				}
+			}
+			write(updated, nil)
+			want := [][]string{updated.csvHeader(), other.csvRow()}
+			if got := readReport(t, filepath.Join(dir, "report.csv")); !reflect.DeepEqual(got, want) {
+				t.Fatalf("empty retry left %v, want %v", got, want)
+			}
 		})
+	}
+}
+
+func TestClaimlessVolumesSurviveRetry(t *testing.T) {
+	dir := t.TempDir()
+	a, b := newStorageRow(&fakeTimeRange), newStorageRow(&fakeTimeRange)
+	a.PersistentVolume, b.PersistentVolume = "pv-a", "pv-b"
+	for _, class := range []string{"old", "new"} {
+		a.StorageClass, b.StorageClass = class, class
+		if err := writeReport(dir, "storage.csv", a, mappedCSVStruct{"a": a, "b": b}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := readReport(t, filepath.Join(dir, "storage.csv"))
+	if !reflect.DeepEqual(got, [][]string{a.csvHeader(), a.csvRow(), b.csvRow()}) &&
+		!reflect.DeepEqual(got, [][]string{a.csvHeader(), b.csvRow(), a.csvRow()}) {
+		t.Fatalf("expected both claimless volumes exactly once, got %v", got)
+	}
+}
+
+func TestFailedReplacementPreservesReport(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "pods.csv")
+	pod := newPodRow(&fakeTimeRange)
+	original := strings.Join(pod.csvHeader(), ",") + "\n\"unterminated"
+	if err := os.WriteFile(path, []byte(original), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeReport(dir, "pods.csv", pod, mappedCSVStruct{"pod": pod}); !errors.Is(err, csv.ErrQuote) {
+		t.Fatalf("expected CSV error, got %v", err)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != original {
+		t.Fatalf("original changed: %q, %v", got, err)
+	}
+	if files, err := os.ReadDir(dir); err != nil || len(files) != 1 {
+		t.Fatalf("unexpected temporary files: %v, %v", files, err)
+	}
+}
+
+func TestWriteIntervalsPropagatesFlushFailure(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pods.csv")
+	dst, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dst.Close(); err != nil {
+		t.Fatal(err)
+	}
+	pod := newPodRow(&fakeTimeRange)
+	if err := writeIntervals(dst, path, pod, mappedCSVStruct{"pod": pod}); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("expected flush to a closed file to fail, got %v", err)
+	}
+}
+
+// Older reports can have additional copies appended after later hours.
+func TestReplaceScatteredPodRows(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "pod.csv")
+	ts := fakeTimeRange
+	pod := newPodRow(&ts)
+	pod.Pod = "example"
+	ts.Start, ts.End = ts.Start.Add(time.Hour), ts.End.Add(time.Hour)
+	later := newPodRow(&ts)
+	later.Pod = pod.Pod
+	var contents strings.Builder
+	writer := csv.NewWriter(&contents)
+	pod.PodUsageCPUCoreSeconds = "10"
+	first := pod.csvRow()
+	pod.PodUsageCPUCoreSeconds = "11"
+	second := pod.csvRow()
+	pod.PodUsageCPUCoreSeconds = "12"
+	if err := writer.WriteAll([][]string{pod.csvHeader(), first, later.csvRow(), second, pod.csvRow()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(contents.String()), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	pod.PodUsageCPUCoreSeconds = "13"
+	if err := writeReport(dir, "pod.csv", pod, mappedCSVStruct{pod.Pod: pod}); err != nil {
+		t.Fatal(err)
+	}
+	want := [][]string{pod.csvHeader(), pod.csvRow(), later.csvRow()}
+	if got := readReport(t, path); !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
 	}
 }

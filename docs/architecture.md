@@ -161,7 +161,8 @@ GenerateReports(cr *MetricsConfig, dirCfg *DirectoryConfig, collector *Prometheu
    - `cm-openshift-nvidia-gpu-usage-*.csv`
    - `ros-openshift-container-*.csv`
    - `ros-openshift-namespace-*.csv`
-4. Write to staging directory
+4. Replace the interval in each CSV in `data/`. Cost reports use one-hour intervals and resource optimization reports use 15-minute intervals. The writer streams other intervals in order and renames a synced temporary file over the original. A retry replaces the entire interval even if values or the set of resources changed.
+5. After each completed hour, save `LastQuerySuccessTime` before packaging or upload. On a status conflict, the controller reads the current resource version and retries the patch. If saving fails, reconciliation stops and leaves the CSVs available for retry.
 
 ### 4. Storage Management
 
@@ -173,8 +174,8 @@ Manages local filesystem for reports.
 ```
 /tmp/koku-metrics-operator-reports/  (or PVC mount)
 ├── upload/          # Packaged reports ready for upload
-├── staging/         # Newly generated CSV reports
-└── data/            # Working directory
+├── staging/         # CSV files being packaged
+└── data/            # Reports under collection
 ```
 
 **DirectoryConfig:**
@@ -332,7 +333,9 @@ Reconcile()
   │   └─► collector.GenerateReports()
   │       ├─► Query Prometheus for each metric type
   │       ├─► Process and aggregate data
-  │       └─► Write CSV reports to staging/
+  │       └─► Replace each CSV interval in data/
+  │
+  ├─► Save query progress for the hour
   │
   ├─► Packaging
   │   ├─► packager.PackageReports()
@@ -347,8 +350,8 @@ Reconcile()
   ├─► storage.RemoveOldReports()
   │   └─► Clean up based on max_reports_to_store
   │
-  └─► updateStatusAndLogError()
-      └─► Update CR status with results
+  └─► saveStatus()
+      └─► Save packaging and upload results
 ```
 
 ## Configuration and Scheduling

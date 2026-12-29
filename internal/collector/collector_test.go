@@ -1,6 +1,7 @@
 package collector
 
 import (
+	"encoding/csv"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -19,7 +21,6 @@ import (
 
 	metricscfgv1beta1 "github.com/project-koku/koku-metrics-operator/api/v1beta1"
 	"github.com/project-koku/koku-metrics-operator/internal/dirconfig"
-	"github.com/project-koku/koku-metrics-operator/internal/strset"
 	"github.com/project-koku/koku-metrics-operator/internal/testutils"
 )
 
@@ -90,40 +91,42 @@ func getFiles(dir string, t *testing.T) map[string]*os.File {
 		if err != nil {
 			t.Fatalf("failed to open %s: %v", file.Name(), err)
 		}
+		t.Cleanup(func() { f.Close() })
 		fileMap[file.Name()] = f
 	}
 	return fileMap
 }
 
+func sortedRecords(file *os.File) ([][]string, error) {
+	rows, err := csv.NewReader(file).ReadAll()
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", file.Name(), err)
+	}
+	if len(rows) == 0 {
+		return nil, fmt.Errorf("missing CSV header in %s", file.Name())
+	}
+	// Map iteration can reorder resources. Keep duplicate records visible.
+	slices.SortFunc(rows[1:], slices.Compare[[]string])
+	return rows, nil
+}
+
 func compareFiles(expected, generated *os.File) error {
-	files := map[string]*os.File{"e": expected, "g": generated}
-	sets := map[string]*strset.Set{"e": strset.NewSet(), "g": strset.NewSet()}
-	for i, file := range files {
-		var err error
-		_, err = readCSV(file, sets[i], "")
-		if err != nil {
-			return fmt.Errorf("failed to readCSV %s: %v", file.Name(), err)
+	want, err := sortedRecords(expected)
+	if err != nil {
+		return err
+	}
+	got, err := sortedRecords(generated)
+	if err != nil {
+		return err
+	}
+	if len(got) != len(want) {
+		return fmt.Errorf("got %d records, want %d", len(got), len(want))
+	}
+	for i, row := range got {
+		if !slices.Equal(row, want[i]) {
+			return fmt.Errorf("record %d: got %q, want %q", i, row, want[i])
 		}
 	}
-
-	var b strings.Builder
-	b.WriteString("Missing Rows:\n")
-	b.WriteString("\tGenerated is missing:\n")
-	for val := range sets["e"].Range() {
-		if !sets["g"].Contains(val) {
-			fmt.Fprintf(&b, "\t\t%s\n", val)
-		}
-	}
-	b.WriteString("\tGenerated has extra rows:\n")
-	for val := range sets["g"].Range() {
-		if !sets["e"].Contains(val) {
-			fmt.Fprintf(&b, "\t\t%s\n", val)
-		}
-	}
-	if b.String() != "Missing Rows:\n\tGenerated is missing:\n\tGenerated has extra rows:\n" {
-		return errors.New(b.String())
-	}
-
 	return nil
 }
 
@@ -166,8 +169,10 @@ func TestGenerateReports(t *testing.T) {
 		},
 		TimeSeries: &copyfakeTimeRange,
 	}
-	if err := GenerateReports(fakeCR, fakeDirCfg, fakeCollector); err != nil {
-		t.Errorf("Failed to generate reports: %v", err)
+	for range 2 {
+		if err := GenerateReports(fakeCR, fakeDirCfg, fakeCollector); err != nil {
+			t.Fatalf("Failed to generate reports: %v", err)
+		}
 	}
 
 	// ####### everything below compares the generated reports to the expected reports #######

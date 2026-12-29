@@ -6,120 +6,106 @@
 package collector
 
 import (
-	"bufio"
 	"encoding/csv"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
-
-	"github.com/project-koku/koku-metrics-operator/internal/strset"
+	"slices"
 )
 
-type dataInterface interface {
-	writeToFile(io.Writer, *strset.Set, bool) error
-	getPrefix() string
-}
-
-type fileInterface interface {
-	getName() string
-	getOrCreateFile() (*os.File, bool, error)
-}
-
-type data struct {
-	queryData mappedCSVStruct
-	headers   []string
-	prefix    string
-}
-
-type file struct {
-	name string
-	path string
-}
-
-type report struct {
-	data dataInterface
-	file fileInterface
-	size int64
-}
-
-// writeToFile writes the rows to file. Writes headers if file was created.
-func (d *data) writeToFile(file io.Writer, set *strset.Set, created bool) error {
-	cw := csv.NewWriter(file)
-	if created {
-		if err := cw.Write(d.headers); err != nil {
-			return fmt.Errorf("writeToFile: failed to write headers: %v", err)
-		}
+// writeReport replaces one complete interval, including resources that disappeared
+// on retry. The template identifies the interval even when the new result is empty.
+func writeReport(dir, name string, template csvStruct, rows mappedCSVStruct) error {
+	if err := os.MkdirAll(dir, os.ModePerm); err != nil {
+		return fmt.Errorf("create reports directory: %w", err)
 	}
-	for _, row := range d.queryData {
-		if !set.Contains(row.string()) {
-			if err := cw.Write(row.csvRow()); err != nil {
-				return fmt.Errorf("writeToFile: failed to write data row: %v", err)
+	path := filepath.Join(dir, name)
+	// Keep the temporary file on the same filesystem and out of the packager's *.csv selection.
+	tmp, err := os.CreateTemp(dir, "."+name+"-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temporary report: %w", err)
+	}
+	defer os.Remove(tmp.Name())
+
+	err = writeIntervals(tmp, path, template, rows)
+	if err == nil {
+		err = tmp.Sync()
+	}
+	closeErr := tmp.Close()
+	if err != nil {
+		return fmt.Errorf("write temporary report: %w", err)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("close temporary report: %w", closeErr)
+	}
+	if err := os.Rename(tmp.Name(), path); err != nil {
+		return fmt.Errorf("replace report: %w", err)
+	}
+	return nil
+}
+
+func writeIntervals(dst io.Writer, path string, template csvStruct, rows mappedCSVStruct) error {
+	writer := csv.NewWriter(dst)
+	header := template.csvHeader()
+	if err := writer.Write(header); err != nil {
+		return err
+	}
+	src, err := os.Open(path)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if src != nil {
+		defer src.Close()
+		reader := csv.NewReader(src)
+		reader.ReuseRecord = true
+		existing, err := reader.Read()
+		if err != nil && err != io.EOF {
+			return err
+		}
+		if err == nil && !slices.Equal(existing, header) {
+			return fmt.Errorf("unexpected report header")
+		}
+
+		// The packager derives the manifest range from the first and last rows.
+		// Insert the replacement in time order, skipping every old copy.
+		interval := template.interval()
+		for {
+			record, err := reader.Read()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				return fmt.Errorf("read existing report: %w", err)
+			}
+			// Each record has the header's field count. UTC dates sort chronologically.
+			order := slices.Compare(record[:len(interval)], interval)
+			if order == 0 {
+				continue
+			}
+			if order > 0 && len(rows) > 0 {
+				if err := writeRows(writer, rows); err != nil {
+					return err
+				}
+				rows = nil
+			}
+			if err := writer.Write(record); err != nil {
+				return err
 			}
 		}
 	}
-	cw.Flush()
-	return cw.Error()
+	if err := writeRows(writer, rows); err != nil {
+		return err
+	}
+	writer.Flush()
+	return writer.Error()
 }
 
-func (d *data) getPrefix() string {
-	return d.prefix
-}
-
-func (f *file) getName() string {
-	return f.name
-}
-
-func (f *file) getOrCreateFile() (*os.File, bool, error) {
-	if _, err := os.Stat(f.path); os.IsNotExist(err) {
-		if err := os.MkdirAll(f.path, os.ModePerm); err != nil {
-			return nil, false, err
+func writeRows(writer *csv.Writer, rows mappedCSVStruct) error {
+	for _, row := range rows {
+		if err := writer.Write(row.csvRow()); err != nil {
+			return err
 		}
 	}
-	filePath := filepath.Join(f.path, f.name)
-	_, err := os.Stat(filePath)
-	if os.IsNotExist(err) {
-		file, err := os.Create(filePath)
-		return file, true, err
-	}
-	if err != nil {
-		return nil, false, err
-	}
-	file, err := os.OpenFile(filePath, os.O_APPEND|os.O_RDWR, 0644)
-	return file, false, err
-}
-
-func (r *report) writeReport() error {
-	csvFile, fileCreated, err := r.file.getOrCreateFile()
-	if err != nil {
-		return fmt.Errorf("writeReport: failed to get or create csv: %v", err)
-	}
-	defer csvFile.Close()
-	set, err := readCSV(csvFile, strset.NewSet(), r.data.getPrefix())
-	if err != nil {
-		return fmt.Errorf("writeReport: failed to read csv: %v", err)
-	}
-	if err := r.data.writeToFile(csvFile, set, fileCreated); err != nil {
-		return fmt.Errorf("writeReport: failed to write to file: %v", err)
-	}
-	fileInfo, err := csvFile.Stat()
-	if err != nil {
-		return fmt.Errorf("writeReport: failed to get file size: %v", err)
-	}
-	r.size = fileInfo.Size()
-	return csvFile.Sync()
-}
-
-// readCSV reads the file and puts each row into a set, excluding rows that do not start with prefix.
-func readCSV(handle io.Reader, set *strset.Set, prefix string) (*strset.Set, error) {
-	scanner := bufio.NewScanner(handle)
-	scanner.Scan() // skip headers
-	for scanner.Scan() {
-		line := scanner.Text()
-		if strings.HasPrefix(line, prefix) {
-			set.Add(scanner.Text())
-		}
-	}
-	return set, scanner.Err()
+	return nil
 }
