@@ -199,7 +199,7 @@ Compresses reports into tar.gz archives for upload.
 **FilePackager:**
 - Renames damaged CSVs to `<name>.csv.invalid`, logs an error, and packages the remaining reports. Only the latest damaged copy of each report is kept.
 - Omits header-only CSVs after an empty retry. If every report is empty, packaging produces no archive.
-- Reads the manifest interval from a populated pod report, falling back to node usage and then the first populated report in the batch.
+- Sets the manifest range to the earliest start and the latest end of all rows in the pod reports, also when the batch has one report per month. Falls back to the node reports and then to the first populated report in the batch.
 - Bundles multiple CSV files into a single archive
 - Splits by size limit (default: 100MB)
 - Adds manifest with metadata (cluster ID, timestamps, file list)

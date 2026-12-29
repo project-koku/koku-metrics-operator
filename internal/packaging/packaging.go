@@ -48,6 +48,7 @@ type FilesAction func(src, dst string) error
 
 const (
 	timestampFormat = "20060102T150405.999999"
+	intervalFormat  = "2006-01-02 15:04:05.999999999 -0700 MST"
 
 	megaByte int64 = 1024 * 1024
 
@@ -328,63 +329,57 @@ func getIndex(array []string, val string) (int, error) {
 	return -1, err
 }
 
-// getStartEnd grabs the start and end interval from the csvFile
-func (p *FilePackager) getStartEnd(filePath string) error {
+// getStartEnd returns the earliest interval start and the latest interval end in the csvFile.
+// Every row counts, because missed hours can be appended after newer ones.
+func getStartEnd(filePath string) (start, end time.Time, err error) {
 	csvFile, err := os.Open(filePath)
 	if err != nil {
-		return fmt.Errorf("getStartEnd: error opening file: %w", err)
+		return start, end, fmt.Errorf("getStartEnd: error opening file: %w", err)
 	}
 	defer csvFile.Close()
 	csvReader := csv.NewReader(csvFile)
+	csvReader.ReuseRecord = true
 	csvHeader, err := csvReader.Read()
 	if err != nil {
-		return fmt.Errorf("getStartEnd: error reading file: %w", err)
+		return start, end, fmt.Errorf("getStartEnd: error reading file: %w", err)
 	}
 	startIndex, err := getIndex(csvHeader, "interval_start")
 	if err != nil {
-		return fmt.Errorf("getStartEnd: error getting the start index: %v", err)
+		return start, end, fmt.Errorf("getStartEnd: error getting the start index: %w", err)
 	}
 	endIndex, err := getIndex(csvHeader, "interval_end")
 	if err != nil {
-		return fmt.Errorf("getStartEnd: error getting the end index: %v", err)
+		return start, end, fmt.Errorf("getStartEnd: error getting the end index: %w", err)
 	}
-	// grab the first line to get the initial interval start
-	firstLine, err := csvReader.Read()
-	if err != nil {
-		return fmt.Errorf("getStartEnd: error reading file: %w", err)
-	}
-	startInterval := firstLine[startIndex]
-	start, err := time.Parse("2006-01-02 15:04:05.999999999 -0700 MST", startInterval)
-	if err != nil {
-		return fmt.Errorf("parse interval start: %w", err)
-	}
-	// need to grab the last line in the file to get the last interval end
-	lastLine, err := getLastRow(csvReader, firstLine)
-	if err != nil {
-		return fmt.Errorf("getStartEnd: getLastRow: %w", err)
-	}
-	endInterval := lastLine[endIndex]
-	end, err := time.Parse("2006-01-02 15:04:05.999999999 -0700 MST", endInterval)
-	if err != nil {
-		return fmt.Errorf("parse interval end: %w", err)
-	}
-	p.start, p.end = start, end
-	return nil
-}
-
-func getLastRow(csvReader *csv.Reader, firstRow []string) ([]string, error) {
-	lastRow := firstRow
-	for {
-		record, err := csvReader.Read()
-		if errors.Is(err, io.EOF) {
-			break
+	var lastStart, lastEnd string
+	for rows := 0; ; rows++ {
+		row, err := csvReader.Read()
+		if err == io.EOF && rows > 0 {
+			return start, end, nil
 		}
 		if err != nil {
-			return nil, err
+			return start, end, fmt.Errorf("getStartEnd: error reading file: %w", err)
 		}
-		lastRow = record
+		// Rows of the same interval follow each other, so parse only when it changes.
+		if rows > 0 && row[startIndex] == lastStart && row[endIndex] == lastEnd {
+			continue
+		}
+		lastStart, lastEnd = row[startIndex], row[endIndex]
+		rowStart, err := time.Parse(intervalFormat, lastStart)
+		if err != nil {
+			return start, end, fmt.Errorf("parse interval start: %w", err)
+		}
+		rowEnd, err := time.Parse(intervalFormat, lastEnd)
+		if err != nil {
+			return start, end, fmt.Errorf("parse interval end: %w", err)
+		}
+		if rows == 0 || rowStart.Before(start) {
+			start = rowStart
+		}
+		if rows == 0 || rowEnd.After(end) {
+			end = rowEnd
+		}
 	}
-	return lastRow, nil
 }
 
 // splitFiles breaks larger files into smaller ones
@@ -481,20 +476,48 @@ func isDamaged(err error) bool {
 	return errors.Is(err, io.EOF) || errors.Is(err, errMissingIntervals) || errors.As(err, &csvErr) || errors.As(err, &timeErr)
 }
 
-// boundsReport picks the report that defines the manifest range. Prefer pod usage,
-// then node usage, then the first populated report (including ROS).
-func boundsReport(reports map[string]bool) string {
-	var bounds string
+// boundsReports picks the reports that define the manifest range: all pod usage reports,
+// or else all node usage reports, or else the first populated report (including ROS).
+// There is one report per month, so a batch that crosses months has several of a type.
+// Koku takes the range as proof of coverage, so other types must not extend the pod range.
+func boundsReports(reports map[string]bool) []string {
+	var populated []string
 	for _, name := range slices.Sorted(maps.Keys(reports)) {
-		if !reports[name] {
-			continue
-		}
-		if bounds == "" || strings.HasPrefix(name, "cm-openshift-pod-") ||
-			(strings.HasPrefix(name, "cm-openshift-node-") && !strings.HasPrefix(bounds, "cm-openshift-pod-")) {
-			bounds = name
+		if reports[name] {
+			populated = append(populated, name)
 		}
 	}
-	return bounds
+	for _, prefix := range []string{"cm-openshift-pod-", "cm-openshift-node-"} {
+		var bounds []string
+		for _, name := range populated {
+			if strings.HasPrefix(name, prefix) {
+				bounds = append(bounds, name)
+			}
+		}
+		if len(bounds) > 0 {
+			return bounds
+		}
+	}
+	return populated[:min(1, len(populated))]
+}
+
+// setRange sets the manifest range from the reports that define it. If one of them
+// cannot be read, it returns the name of that report with the error.
+func (p *FilePackager) setRange(reports map[string]bool) (string, error) {
+	p.start, p.end = time.Time{}, time.Time{}
+	for i, name := range boundsReports(reports) {
+		start, end, err := getStartEnd(filepath.Join(p.DirCfg.Reports.Path, name))
+		if err != nil {
+			return name, err
+		}
+		if i == 0 || start.Before(p.start) {
+			p.start = start
+		}
+		if i == 0 || end.After(p.end) {
+			p.end = end
+		}
+	}
+	return "", nil
 }
 
 // inspectReports checks the reports before any of them move, and sets damaged ones
@@ -525,18 +548,14 @@ func (p *FilePackager) inspectReports(entries []os.DirEntry) (map[string]bool, e
 		}
 	}
 	for {
-		bounds := boundsReport(reports)
-		if bounds == "" {
-			return reports, nil
-		}
-		err := p.getStartEnd(filepath.Join(p.DirCfg.Reports.Path, bounds))
+		name, err := p.setRange(reports)
 		if err == nil {
 			return reports, nil
 		}
 		if !isDamaged(err) {
-			return nil, fmt.Errorf("get report range for %s: %w", bounds, err)
+			return nil, fmt.Errorf("get report range for %s: %w", name, err)
 		}
-		if err := quarantine(bounds, err); err != nil {
+		if err := quarantine(name, err); err != nil {
 			return nil, err
 		}
 	}

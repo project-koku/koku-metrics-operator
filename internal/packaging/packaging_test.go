@@ -537,11 +537,12 @@ func TestGetAndRenderManifest(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			testPackager.DirCfg = genDirCfg(t, tt.dirCfg)
 			csvFileNames := testPackager.buildLocalCSVFileList(tt.fileList, tt.dirName)
-			if err := testPackager.getStartEnd(filepath.Join(testPackager.DirCfg.Reports.Path, tt.podReportName)); err != nil {
-				if !tt.expectErr {
-					log.Info("This error occurred", "error", err)
-					t.Fatal("could not set start/end times")
-				}
+			start, end, err := getStartEnd(filepath.Join(testPackager.DirCfg.Reports.Path, tt.podReportName))
+			if (err != nil) != tt.expectErr {
+				t.Fatalf("getStartEnd: got error %v, want error: %v", err, tt.expectErr)
+			}
+			if err == nil {
+				testPackager.start, testPackager.end = start, end
 			}
 			testPackager.getManifest(csvFileNames, tt.dirName, cr)
 			if err := testPackager.manifest.renderManifest(); err != nil {
@@ -554,7 +555,7 @@ func TestGetAndRenderManifest(t *testing.T) {
 			// check that the manifest content is correct
 			manifestData, _ := os.ReadFile(testPackager.manifest.filename)
 			var foundManifest manifest
-			err := json.Unmarshal(manifestData, &foundManifest)
+			err = json.Unmarshal(manifestData, &foundManifest)
 			if err != nil {
 				t.Errorf("Error unmarshaling manifest")
 			}
@@ -1231,5 +1232,86 @@ func TestUnreadableReportKeepsBatchForRetry(t *testing.T) {
 	}
 	if files, err := dirs.Reports.GetFiles(); err != nil || len(files) != 2 {
 		t.Fatalf("expected both reports to remain, got %v, %v", files, err)
+	}
+}
+
+func TestManifestRangeCoversAllRows(t *testing.T) {
+	const (
+		oldPod  = "cm-openshift-pod-usage-202611.csv"
+		newPod  = "cm-openshift-pod-usage-202612.csv"
+		oldNode = "cm-openshift-node-usage-202611.csv"
+		newNode = "cm-openshift-node-usage-202612.csv"
+		ros     = "ros-openshift-container-202611.csv"
+	)
+	hour := func(day, hour int) time.Time { return time.Date(2026, 12, day, hour, 0, 0, 0, time.UTC) }
+	csvRows := func(starts ...time.Time) string {
+		rows := "interval_start,interval_end,resource\n"
+		for _, start := range starts {
+			rows += start.String() + "," + start.Add(time.Hour-time.Second).String() + ",example\n"
+		}
+		return rows
+	}
+	// December 0 is November 30.
+	for name, tc := range map[string]struct {
+		reports    map[string]string
+		start, end time.Time
+		damaged    string
+	}{
+		"missed hours appended out of order": {
+			reports: map[string]string{newPod: csvRows(hour(9, 0), hour(7, 14), hour(8, 23), hour(9, 17))},
+			start:   hour(7, 14), end: hour(9, 17),
+		},
+		"earliest and latest hours in the middle": {
+			reports: map[string]string{newPod: csvRows(hour(8, 0), hour(9, 17), hour(7, 14), hour(8, 1))},
+			start:   hour(7, 14), end: hour(9, 17),
+		},
+		"one pod report per month": {
+			reports: map[string]string{oldPod: csvRows(hour(0, 22), hour(0, 23)), newPod: csvRows(hour(1, 0), hour(1, 1))},
+			start:   hour(0, 22), end: hour(1, 1),
+		},
+		"one node report per month without pods": {
+			reports: map[string]string{oldNode: csvRows(hour(0, 23)), newNode: csvRows(hour(1, 0))},
+			start:   hour(0, 23), end: hour(1, 0),
+		},
+		"other reports do not extend the pod range": {
+			reports: map[string]string{oldNode: csvRows(hour(0, 20)), ros: csvRows(hour(0, 21)), newPod: csvRows(hour(1, 0))},
+			start:   hour(1, 0), end: hour(1, 0),
+		},
+		"damaged month does not contribute": {
+			reports: map[string]string{oldPod: strings.Replace(csvRows(hour(0, 22), hour(0, 23)), "23:59:59", "invalid", 1), newPod: csvRows(hour(1, 0))},
+			start:   hour(1, 0), end: hour(1, 0), damaged: oldPod,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dirs := genDirCfg(t, t.TempDir())
+			p := &FilePackager{DirCfg: dirs, FilesAction: MoveFiles}
+			config := &metricscfgv1beta1.MetricsConfig{}
+			maxSize := int64(100)
+			config.Status.Packaging.MaxSize = &maxSize
+			for file, data := range tc.reports {
+				if err := os.WriteFile(filepath.Join(dirs.Reports.Path, file), []byte(data), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := p.PackageReports(config); err != nil {
+				t.Fatal(err)
+			}
+			packages, err := dirs.Upload.GetFilesFullPath()
+			if err != nil || len(packages) != 1 {
+				t.Fatalf("expected one package, got %v, %v", packages, err)
+			}
+			info, err := p.GetFileInfo(packages[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if end := tc.end.Add(time.Hour - time.Second); !info.Start.Equal(tc.start) || !info.End.Equal(end) {
+				t.Errorf("got %v to %v, want %v to %v", info.Start, info.End, tc.start, end)
+			}
+			if tc.damaged != "" {
+				if _, err := os.Stat(filepath.Join(dirs.Reports.Path, tc.damaged+".invalid")); err != nil {
+					t.Errorf("expected the damaged report to be set aside: %v", err)
+				}
+			}
+		})
 	}
 }

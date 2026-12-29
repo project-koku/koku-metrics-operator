@@ -126,7 +126,6 @@ func writeIntervals(dst io.Writer, path string, template csvStruct, rows mappedC
 			return fmt.Errorf("%w: unexpected report header", errDamagedReport)
 		}
 
-		// The packager derives the manifest range from the first and last rows.
 		// Insert the replacement in time order, skipping every old copy.
 		interval := template.interval()
 		for {
