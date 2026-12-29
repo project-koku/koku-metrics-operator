@@ -298,6 +298,33 @@ Do **not** paste a value that already starts with `sha256:` into a placeholder t
 
 **Keep the operator+bundle snapshot:** annotate `test.appstudio.openshift.io/keep-snapshot=true` on this snapshot as well as on the FBC snapshots (Phase B). Components often use `max-keep-runs=3` — a later push can prune the release candidate before Phase C prod YAMLs.
 
+### A5 — Verify the operator image commit
+
+Before Phase B, confirm the operator image in the snapshot was built from the commit you expect. The operator reports its build commit (`GitCommit`, injected by the Dockerfile with `git rev-list -1 HEAD`) and `koku` maps that SHA to a version (E3), so a wrong value ships silently: Conforma does not check it.
+
+```bash
+SNAP=<snapshot-name>
+SEL='.spec.components[?(@.name=="costmanagement-metrics-operator")]'
+IMG=$(oc get snapshot $SNAP -n cost-mgmt-dev-tenant -o jsonpath="{$SEL.containerImage}")
+REV=$(oc get snapshot $SNAP -n cost-mgmt-dev-tenant -o jsonpath="{$SEL.source.git.revision}")
+echo "expected build commit: $REV"
+
+# 1) image labels
+skopeo inspect --override-os linux --override-arch amd64 docker://$IMG \
+  | jq -r '.Labels | "vcs-ref=\(."vcs-ref") version=\(.version)"'
+
+# 2) commit embedded in the binary (expect a non-zero count for $REV)
+skopeo copy -q --override-os linux --override-arch amd64 docker://$IMG dir:/tmp/op-img
+for l in /tmp/op-img/[0-9a-f]*; do
+  tar -xzOf "$l" usr/bin/costmanagement-metrics-operator 2>/dev/null | grep -a -o "$REV" | sort | uniq -c
+done
+rm -rf /tmp/op-img
+```
+
+Expected: `vcs-ref` equals `$REV`, `version` equals `X.Y.Z`, and the binary contains `$REV`. This `$REV` is also the commit to tag in E1 and to record as `downstream_commit` in E3.
+
+If any value differs (for example the previous release's SHA), stop: the build context is wrong. Do not continue to Phase B; fix the build and wait for a new snapshot.
+
 ## Phase B — FBC (`cost-management-metrics-operator-fbc`)
 
 **Commands, Make targets, catalog layout, gathering CatalogSource images, and `configure_cluster.py`:** follow the **[FBC README](https://github.com/project-koku/cost-management-metrics-operator-fbc)** (SSOT for this repo’s tooling). This section only covers how FBC fits the Downstream release train.
@@ -613,6 +640,7 @@ IBM Z blockers are often **Vault/access**, not test failures. Escalation / proce
 - [ ] Phase A PR: post-port checklist done (FIPS wording, OLM `latest` link, Dockerfile `version`, go-toolset)
 - [ ] Phase A PR merged; operator built; nudge merged with build-commit LABELs
 - [ ] Bundle digest recorded (`REGISTRY_SHA`)
+- [ ] Operator image commit verified (A5): `vcs-ref`, `version`, and binary match the snapshot revision
 - [ ] QE heads-up sent
 - [ ] FBC PR merged; stage **Releases** Succeeded for every OCP you hand to QE (not just Quay/build); `keep-snapshot`; images shared
 - [ ] Prod YAMLs reviewed (advisory type, issues, CVEs); stage catalog Security checked
@@ -638,6 +666,7 @@ IBM Z blockers are often **Vault/access**, not test failures. Escalation / proce
 | Dockerfile `version=` still previous release | Bump `LABEL version` after taking Downstream Dockerfile |
 | Stage missing / wrong snapshots | Prefer builds from the **merged** FBC commit SHA; do not mix ad-hoc reruns |
 | Quay image exists but QE cannot install / no CatalogSource in stage | Stage Release never Succeeded (often EC) — do not treat build-only digests as QE-ready |
+| Operator image commit differs from the expected build SHA | Wrong build context; run [A5](#a5--verify-the-operator-image-commit) before Phase B and rebuild |
 | Prod apply order wrong | Always operator, then FBC |
 | CVE PR merged, customers still flagged | Delivery only after Phase D |
 
