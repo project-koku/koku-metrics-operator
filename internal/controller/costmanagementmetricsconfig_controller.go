@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -26,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/util/retry"
 	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -641,6 +643,17 @@ func packageFiles(p *packaging.FilePackager, cr *metricscfgv1beta1.MetricsConfig
 	}
 }
 
+// hasReports returns whether the reports directory contains CSV reports. It ignores
+// other files, such as reports that were set aside because they were damaged.
+func hasReports(dirCfg *dirconfig.DirectoryConfig) bool {
+	files, err := dirCfg.Reports.GetFiles()
+	if err != nil {
+		log.Error(err, "failed to read reports directory")
+		return false
+	}
+	return slices.ContainsFunc(files, func(name string) bool { return strings.HasSuffix(name, ".csv") })
+}
+
 func filesToUpload(cr *metricscfgv1beta1.MetricsConfig, dirCfg *dirconfig.DirectoryConfig) ([]string, error) {
 	if !checkCycle(log, *cr.Status.Upload.UploadCycle, cr.Status.Upload.LastSuccessfulUploadTime, "upload") {
 		return nil, nil
@@ -920,10 +933,16 @@ func (r *MetricsConfigReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// after upgrade, package all the files so that the next prometheus query generates a fresh report
 	if newInstall && dirCfg != nil {
 		log.Info("checking for files from an old operator version")
-		files, err := dirCfg.Reports.GetFiles()
-		if err == nil && len(files) > 0 {
+		if hasReports(dirCfg) {
 			log.Info("packaging files from an old operator version")
 			packageFiles(packager, cr)
+			if hasReports(dirCfg) {
+				// New reports may use a different format, so do not collect on top of the old
+				// ones. Keep the previous commit in the status so the next reconcile retries.
+				cr.Status.OperatorCommit = crOriginal.Status.OperatorCommit
+				r.updateStatusAndLogError(ctx, cr)
+				return ctrl.Result{}, fmt.Errorf("package reports from previous operator version: %s", cr.Status.Packaging.PackagingError)
+			}
 			// after packaging files after an upgrade, truncate the start time so we recollect
 			// all of today's data. This ensures that today's report contains any new report changes.
 			startTime = startTime.Truncate(24 * time.Hour)
@@ -949,15 +968,26 @@ func (r *MetricsConfigReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 				End:   t.Add(59*time.Minute + 59*time.Second),
 				Step:  time.Minute,
 			}
-			if err := collectPromStats(r, cr, dirCfg, timeRange); err != nil {
-				if errors.Is(err, collector.ErrNoData) && t.Hour() == 0 && t.Day() != endTime.Day() && r.initialDataCollection {
-					// if there is no data for the first hour of the day, and we are doing the
-					// initial data collection, skip to the next day so we avoid collecting
-					// partial data for a full day. This ensures we are generating a full daily
-					// report upon initial ingest.
-					log.Info("skipping data collection for day", "datetime", timeRange.Start)
-					break
+			queryErr := collectPromStats(r, cr, dirCfg, timeRange)
+			if !cr.Status.Prometheus.LastQuerySuccessTime.Equal(&crOriginal.Status.Prometheus.LastQuerySuccessTime) {
+				// Persist progress before any packaging can move the reports away.
+				progress := crOriginal.DeepCopy()
+				progress.Status.Prometheus = cr.Status.Prometheus
+				progress.Status.Reports = cr.Status.Reports
+				progress.Status.OperatorCommit = cr.Status.OperatorCommit
+				if err := r.saveStatus(ctx, crOriginal, progress); err != nil {
+					if k8sErrors.IsNotFound(err) {
+						return ctrl.Result{}, nil
+					}
+					return ctrl.Result{}, fmt.Errorf("save query progress for %s: %w", t, err)
 				}
+				crOriginal = progress
+				cr.ResourceVersion = progress.ResourceVersion
+			}
+			if errors.Is(queryErr, collector.ErrNoData) && t.Hour() == 0 && t.Day() != endTime.Day() && r.initialDataCollection {
+				// Skip the day on initial collection if its first hour is missing.
+				log.Info("skipping data collection for day", "datetime", timeRange.Start)
+				break
 			}
 			t = t.Add(1 * time.Hour)
 		}
@@ -971,7 +1001,10 @@ func (r *MetricsConfigReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		}
 	}
 
-	r.initialDataCollection = false
+	if r.initialDataCollection {
+		cr.Status.Prometheus.PreviousDataCollected = true
+		r.initialDataCollection = false
+	}
 	packager.FilesAction = packaging.CopyFiles
 	if endTime.Hour() == HOURS_IN_DAY {
 		// when we've reached the end of the day. move the files so we stop appending to them
@@ -1010,7 +1043,7 @@ func (r *MetricsConfigReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	}
 	cr.Status.Packaging.PackagedFiles = uploadFiles
 
-	if err := r.Status().Update(ctx, cr); err != nil {
+	if err := r.saveStatus(ctx, crOriginal, cr); err != nil {
 		log.Info("failed to update MetricsConfig status", "error", err)
 		result = ctrl.Result{}
 		errorSlice = append(errorSlice, err)
@@ -1018,6 +1051,39 @@ func (r *MetricsConfigReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 
 	// Requeue for processing after 5 minutes
 	return result, concatErrs(errorSlice...)
+}
+
+// saveStatus patches only this reconcile's changes. On conflict, refresh the
+// resource version directly from the API server without replaying collection.
+func (r *MetricsConfigReconciler) saveStatus(ctx context.Context, before, desired *metricscfgv1beta1.MetricsConfig) error {
+	base := before.DeepCopy()
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		patch := client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})
+		// Keep the API response separate from the local changes. Otherwise the
+		// final patch could undo unrelated status updates from another writer.
+		target := base.DeepCopy()
+		desired.Status.DeepCopyInto(&target.Status)
+		err := r.Status().Patch(ctx, target, patch)
+		if err == nil {
+			desired.ResourceVersion = target.ResourceVersion
+			return nil
+		}
+		if !k8sErrors.IsConflict(err) {
+			return err
+		}
+		current := &metricscfgv1beta1.MetricsConfig{}
+		if getErr := r.apiReader.Get(ctx, client.ObjectKeyFromObject(before), current); getErr != nil {
+			return getErr
+		}
+		if current.UID != before.UID || current.Generation != before.Generation || !current.DeletionTimestamp.IsZero() {
+			return fmt.Errorf("MetricsConfig changed during reconciliation")
+		}
+		if current.Status.Prometheus.LastQuerySuccessTime.After(desired.Status.Prometheus.LastQuerySuccessTime.Time) {
+			return fmt.Errorf("query progress already advanced during reconciliation")
+		}
+		base.ResourceVersion = current.ResourceVersion
+		return err
+	})
 }
 
 // SetupWithManager Setup reconciliation with manager object

@@ -90,19 +90,24 @@ func getTimeRange(ctx context.Context, r *MetricsConfigReconciler, cr *metricscf
 		setRetentionPeriod(ctx, r)
 	}
 
+	collectPrevious := cr.Spec.PrometheusConfig.CollectPreviousData != nil && *cr.Spec.PrometheusConfig.CollectPreviousData
+	r.initialDataCollection = false
+
 	// logic for gathering previous data upon CR creation
-	if cr.Spec.PrometheusConfig.CollectPreviousData != nil &&
-		*cr.Spec.PrometheusConfig.CollectPreviousData &&
-		cr.Status.Prometheus.LastQuerySuccessTime.IsZero() {
+	if collectPrevious && cr.Status.Prometheus.LastQuerySuccessTime.IsZero() {
 		// LastQuerySuccessTime is zero when the CR is first created. We will only reset `start` to the beginning of
 		// the retention period when the CR is first created, otherwise we stick to using the start of the previous full hour.
 		log.Info(fmt.Sprintf("duration used: %s", retentionPeriod))
 		start = start.Add(-1 * retentionPeriod).Truncate(24 * time.Hour)
 		log.Info(fmt.Sprintf("start used: %s", start))
-		cr.Status.Prometheus.PreviousDataCollected = true
+		// Reconcile sets PreviousDataCollected once the whole range has been processed.
+		cr.Status.Prometheus.PreviousDataCollected = false
 		r.initialDataCollection = true
 		return start, end
 	}
+
+	// Progress without PreviousDataCollected means the initial collection was interrupted.
+	r.initialDataCollection = collectPrevious && !cr.Status.Prometheus.PreviousDataCollected
 
 	if !cr.Status.Prometheus.LastQuerySuccessTime.IsZero() && start.Sub(cr.Status.Prometheus.LastQuerySuccessTime.Time) > time.Hour {
 		// If we have previously had successful queries, and the difference between the last success and the current hour to query
@@ -113,6 +118,14 @@ func getTimeRange(ctx context.Context, r *MetricsConfigReconciler, cr *metricscf
 			start = start.Add(-1 * retentionPeriod).Truncate(24 * time.Hour)
 		} else {
 			start = cr.Status.Prometheus.LastQuerySuccessTime.Add(time.Hour)
+			if r.initialDataCollection {
+				// Resume from midnight so that the first hour again decides whether to skip
+				// the day. Rewind the progress too, or collectPromStats would not query a
+				// first hour that was already processed.
+				start = start.UTC().Truncate(24 * time.Hour)
+				cr.Status.Prometheus.LastQuerySuccessTime = metav1.NewTime(start.Add(-time.Hour))
+				log.Info("resuming initial data collection", "start", start)
+			}
 		}
 	}
 	return start, end
@@ -186,7 +199,11 @@ func collectPromStats(r *MetricsConfigReconciler, cr *metricscfgv1beta1.MetricsC
 			cr.Status.Reports.DataCollectionMessage = "No namespaces contain the `cost_management_optimizations=\"true\"` label, so no resource optimization metrics were collected."
 			log.Info("no namespaces contain the `cost_management_optimizations=\"true\"` label, so no resource optimization metrics were collected")
 		} else {
-			retryTracker[timeRange.Start]++
+			// Cost reports for this hour are already written when resource optimization
+			// fails. Keep retrying so that a long outage does not drop those samples.
+			if !errors.Is(err, collector.ErrROSCollection) {
+				retryTracker[timeRange.Start]++
+			}
 			cr.Status.Reports.DataCollectionMessage = fmt.Sprintf("error: %v", err)
 			log.Error(err, "failed to generate reports")
 		}

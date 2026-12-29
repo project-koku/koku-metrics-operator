@@ -1,6 +1,7 @@
 package collector
 
 import (
+	"encoding/csv"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,7 +10,9 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -19,7 +22,6 @@ import (
 
 	metricscfgv1beta1 "github.com/project-koku/koku-metrics-operator/api/v1beta1"
 	"github.com/project-koku/koku-metrics-operator/internal/dirconfig"
-	"github.com/project-koku/koku-metrics-operator/internal/strset"
 	"github.com/project-koku/koku-metrics-operator/internal/testutils"
 )
 
@@ -90,40 +92,42 @@ func getFiles(dir string, t *testing.T) map[string]*os.File {
 		if err != nil {
 			t.Fatalf("failed to open %s: %v", file.Name(), err)
 		}
+		t.Cleanup(func() { f.Close() })
 		fileMap[file.Name()] = f
 	}
 	return fileMap
 }
 
+func sortedRecords(file *os.File) ([][]string, error) {
+	rows, err := csv.NewReader(file).ReadAll()
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", file.Name(), err)
+	}
+	if len(rows) == 0 {
+		return nil, fmt.Errorf("missing CSV header in %s", file.Name())
+	}
+	// Map iteration can reorder resources. Keep duplicate records visible.
+	slices.SortFunc(rows[1:], slices.Compare[[]string])
+	return rows, nil
+}
+
 func compareFiles(expected, generated *os.File) error {
-	files := map[string]*os.File{"e": expected, "g": generated}
-	sets := map[string]*strset.Set{"e": strset.NewSet(), "g": strset.NewSet()}
-	for i, file := range files {
-		var err error
-		_, err = readCSV(file, sets[i], "")
-		if err != nil {
-			return fmt.Errorf("failed to readCSV %s: %v", file.Name(), err)
+	want, err := sortedRecords(expected)
+	if err != nil {
+		return err
+	}
+	got, err := sortedRecords(generated)
+	if err != nil {
+		return err
+	}
+	if len(got) != len(want) {
+		return fmt.Errorf("got %d records, want %d", len(got), len(want))
+	}
+	for i, row := range got {
+		if !slices.Equal(row, want[i]) {
+			return fmt.Errorf("record %d: got %q, want %q", i, row, want[i])
 		}
 	}
-
-	var b strings.Builder
-	b.WriteString("Missing Rows:\n")
-	b.WriteString("\tGenerated is missing:\n")
-	for val := range sets["e"].Range() {
-		if !sets["g"].Contains(val) {
-			fmt.Fprintf(&b, "\t\t%s\n", val)
-		}
-	}
-	b.WriteString("\tGenerated has extra rows:\n")
-	for val := range sets["g"].Range() {
-		if !sets["e"].Contains(val) {
-			fmt.Fprintf(&b, "\t\t%s\n", val)
-		}
-	}
-	if b.String() != "Missing Rows:\n\tGenerated is missing:\n\tGenerated has extra rows:\n" {
-		return errors.New(b.String())
-	}
-
 	return nil
 }
 
@@ -133,7 +137,8 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-func TestGenerateReports(t *testing.T) {
+func newFixtureCollector(t *testing.T) *PrometheusCollector {
+	t.Helper()
 	mapResults := make(mappedMockPromResult)
 	queryList := []*querys{nodeQueries, namespaceQueries, podQueries, volQueries, vmQueries, costNvidiaGpuMemoryCapacityMIGQueries, costNvidiaGpuMemoryCapacityNonMIGQueries, costNvidiaGpuUtilizationQueries, costNvidiaGpuMaxSlicesQueries}
 	for _, q := range queryList {
@@ -159,15 +164,21 @@ func TestGenerateReports(t *testing.T) {
 	}
 
 	copyfakeTimeRange := fakeTimeRange
-	fakeCollector := &PrometheusCollector{
+	return &PrometheusCollector{
 		PromConn: mockPrometheusConnection{
 			mappedResults: &mapResults,
 			t:             t,
 		},
 		TimeSeries: &copyfakeTimeRange,
 	}
-	if err := GenerateReports(fakeCR, fakeDirCfg, fakeCollector); err != nil {
-		t.Errorf("Failed to generate reports: %v", err)
+}
+
+func TestGenerateReports(t *testing.T) {
+	fakeCollector := newFixtureCollector(t)
+	for range 2 {
+		if err := GenerateReports(fakeCR, fakeDirCfg, fakeCollector); err != nil {
+			t.Fatalf("Failed to generate reports: %v", err)
+		}
 	}
 
 	// ####### everything below compares the generated reports to the expected reports #######
@@ -556,43 +567,45 @@ func TestGenerateReportsNoNodeData(t *testing.T) {
 }
 
 func TestGenerateReportsWriteErrors(t *testing.T) {
-	// use valid test data
-	mapResults := make(mappedMockPromResult)
-	queryList := []*querys{nodeQueries, namespaceQueries, podQueries, volQueries, vmQueries, costNvidiaGpuMemoryCapacityMIGQueries, costNvidiaGpuMemoryCapacityNonMIGQueries, costNvidiaGpuUtilizationQueries, costNvidiaGpuMaxSlicesQueries}
-	for _, q := range queryList {
-		for _, query := range *q {
-			res := &model.Matrix{}
-			Load(filepath.Join("test_files", "test_data", query.Name), res, t)
-			mapResults[query.QueryString] = &mockPromResult{value: *res}
+	t.Run("reports path is a file", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "reports")
+		if err := os.WriteFile(path, nil, 0600); err != nil {
+			t.Fatal(err)
 		}
-	}
+		dirs := &dirconfig.DirectoryConfig{Reports: dirconfig.Directory{Path: path}}
+		err := GenerateReports(fakeCR.DeepCopy(), dirs, newFixtureCollector(t))
+		if err == nil || !strings.Contains(err.Error(), "failed to write node report") {
+			t.Fatalf("expected failure on the first report, got %v", err)
+		}
+	})
 
-	copyfakeTimeRange := fakeTimeRange
-	fakeCollector := &PrometheusCollector{
-		PromConn: mockPrometheusConnection{
-			mappedResults: &mapResults,
-			t:             t,
-		},
-		TimeSeries: &copyfakeTimeRange,
-	}
-
-	// directory config with an invalid path
-	badDirCfg := &dirconfig.DirectoryConfig{
-		Parent:  dirconfig.Directory{Path: "."},
-		Reports: dirconfig.Directory{Path: "/nonexistent/path/that/should/fail"},
-	}
-
-	// should fail when trying to write reports
-	err := GenerateReports(fakeCR, badDirCfg, fakeCollector)
-	if err == nil {
-		t.Error("expected write error but got none")
-	}
-
-	// Due to the sequential nature of report generation, we expect to see
-	// the error from the first report that fails (node report)
-	expectedError := "failed to write node report"
-	if !strings.Contains(err.Error(), expectedError) {
-		t.Errorf("expected error containing %q, got: %v", expectedError, err)
+	// A read error must stop collection at that report, even when earlier files
+	// have already been written. Reading a directory stands in for an I/O error.
+	for _, tc := range []struct{ prefix, report string }{
+		{nodeFilePrefix, "node"},
+		{podFilePrefix, "pod"},
+		{volFilePrefix, "storage"},
+		{vmFilePrefix, "cost vm"},
+		{namespaceFilePrefix, "cost namespace"},
+		{nvidiaGpuFilePrefix, "cost nvidia gpu"},
+		{rosContainerFilePrefix, "resource-optimization container"},
+		{rosNamespaceFilePrefix, "resource-optimization namespace"},
+	} {
+		t.Run(tc.report, func(t *testing.T) {
+			dir := t.TempDir()
+			dirs := &dirconfig.DirectoryConfig{Reports: dirconfig.Directory{Path: dir}}
+			path := filepath.Join(dir, tc.prefix+fakeTimeRange.Start.Format("200601")+".csv")
+			if err := os.Mkdir(path, 0700); err != nil {
+				t.Fatal(err)
+			}
+			err := GenerateReports(fakeCR.DeepCopy(), dirs, newFixtureCollector(t))
+			if !errors.Is(err, syscall.EISDIR) || !strings.Contains(err.Error(), "failed to write "+tc.report+" report") {
+				t.Fatalf("expected a wrapped read error for %s, got %v", tc.report, err)
+			}
+			if isROS := strings.HasPrefix(tc.prefix, "ros-"); errors.Is(err, ErrROSCollection) != isROS {
+				t.Fatalf("only resource optimization failures should be marked as such, got %v", err)
+			}
+		})
 	}
 }
 

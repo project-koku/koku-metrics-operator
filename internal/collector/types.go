@@ -6,7 +6,6 @@
 package collector
 
 import (
-	"strings"
 	"time"
 
 	promv1 "github.com/prometheus/client_golang/api/prometheus/v1"
@@ -29,7 +28,7 @@ func newDates(ts *promv1.Range) *dateTimes {
 	return d
 }
 
-func (dt dateTimes) csvRow() []string {
+func (dt dateTimes) interval() []string {
 	return []string{
 		dt.ReportPeriodStart,
 		dt.ReportPeriodEnd,
@@ -38,12 +37,10 @@ func (dt dateTimes) csvRow() []string {
 	}
 }
 
-func (dt dateTimes) string() string { return strings.Join(dt.csvRow(), ",") }
-
 type csvStruct interface {
 	csvHeader() []string
 	csvRow() []string
-	string() string
+	interval() []string
 }
 
 func newNamespaceRow(ts *promv1.Range) namespaceRow { return namespaceRow{dateTimes: newDates(ts)} }
@@ -85,8 +82,6 @@ func (row namespaceRow) csvRow() []string {
 		row.NamespaceLabels,
 	}
 }
-
-func (row namespaceRow) string() string { return strings.Join(row.csvRow(), ",") }
 
 type nodeRow struct {
 	*dateTimes
@@ -132,8 +127,6 @@ func (row nodeRow) csvRow() []string {
 		row.NodeLabels,
 	}
 }
-
-func (row nodeRow) string() string { return strings.Join(row.csvRow(), ",") }
 
 type podRow struct {
 	*dateTimes
@@ -198,8 +191,6 @@ func (row podRow) csvRow() []string {
 	}
 }
 
-func (row podRow) string() string { return strings.Join(row.csvRow(), ",") }
-
 type storageRow struct {
 	*dateTimes
 	Namespace                                string
@@ -262,8 +253,6 @@ func (row storageRow) csvRow() []string {
 		row.PersistentVolumeClaimLabels,
 	}
 }
-
-func (row storageRow) string() string { return strings.Join(row.csvRow(), ",") }
 
 type vmRow struct {
 	*dateTimes
@@ -374,8 +363,6 @@ func (row vmRow) csvRow() []string {
 	}
 }
 
-func (row vmRow) string() string { return strings.Join(row.csvRow(), ",") }
-
 type nvidiaGpuRow struct {
 	*dateTimes
 	Node                 string `mapstructure:"node"`
@@ -436,8 +423,6 @@ func (row nvidiaGpuRow) csvRow() []string {
 		row.MigStrategy,
 	}
 }
-
-func (row nvidiaGpuRow) string() string { return strings.Join(row.csvRow(), ",") }
 
 type rosContainerRow struct {
 	*dateTimes
@@ -595,8 +580,6 @@ func (row rosContainerRow) csvRow() []string {
 	}
 }
 
-func (row rosContainerRow) string() string { return strings.Join(row.csvRow(), ",") }
-
 type rosNamespaceRow struct {
 	*dateTimes
 	Namespace         string `mapstructure:"namespace"`
@@ -681,5 +664,3 @@ func (row rosNamespaceRow) csvRow() []string {
 		row.PodsTotalAvg,
 	}
 }
-
-func (row rosNamespaceRow) string() string { return strings.Join(row.csvRow(), ",") }
