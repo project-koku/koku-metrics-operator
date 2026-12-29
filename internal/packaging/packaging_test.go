@@ -1098,3 +1098,104 @@ func TestTrimPackages(t *testing.T) {
 		})
 	}
 }
+
+func TestPackageReportsAfterEmptyRetry(t *testing.T) {
+	const (
+		pod       = "cm-openshift-pod-usage-202612.csv"
+		node      = "cm-openshift-node-usage-202612.csv"
+		container = "ros-openshift-container-202612.csv"
+		namespace = "ros-openshift-namespace-202612.csv"
+		header    = "interval_start,interval_end,resource\n"
+	)
+	start := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name             string
+		empty, populated string
+		action           FilesAction
+		duration         time.Duration
+	}{
+		{"pod empty after retry", pod, node, MoveFiles, time.Hour},
+		{"empty container with namespace data", container, namespace, CopyFiles, 15 * time.Minute},
+		{"all reports empty", pod, "", CopyFiles, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dirs := genDirCfg(t, t.TempDir())
+			// Reuse a packager as the controller does across backfill batches.
+			p := &FilePackager{DirCfg: dirs, FilesAction: tc.action, start: start.Add(-time.Hour), end: start.Add(-time.Second)}
+			config := &metricscfgv1beta1.MetricsConfig{}
+			maxSize := int64(100)
+			config.Status.Packaging.MaxSize = &maxSize
+			if err := os.WriteFile(filepath.Join(dirs.Reports.Path, tc.empty), []byte(header), 0600); err != nil {
+				t.Fatal(err)
+			}
+			end := start.Add(tc.duration - time.Second)
+			if tc.populated != "" {
+				rows := header + start.String() + "," + end.String() + ",example\n"
+				if err := os.WriteFile(filepath.Join(dirs.Reports.Path, tc.populated), []byte(rows), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := p.PackageReports(config); err != nil {
+				t.Fatal(err)
+			}
+			files, err := dirs.Upload.GetFilesFullPath()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.populated == "" {
+				if len(files) != 0 || !config.Status.Packaging.LastSuccessfulPackagingTime.IsZero() {
+					t.Fatalf("unexpected package for empty reports: %v", files)
+				}
+				return
+			}
+			if len(files) != 1 {
+				t.Fatalf("expected one package, got %v", files)
+			}
+			info, err := p.GetFileInfo(files[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !info.Start.Equal(start) || !info.End.Equal(end) {
+				t.Fatalf("got %v to %v, want %v to %v", info.Start, info.End, start, end)
+			}
+			names := append(info.Files, info.ROSFiles...)
+			if len(names) != 1 || !strings.Contains(names[0], strings.TrimSuffix(tc.populated, ".csv")) {
+				t.Fatalf("unexpected reports in manifest: %v", names)
+			}
+		})
+	}
+}
+
+func TestMalformedReportKeepsBatchForRetry(t *testing.T) {
+	const header = "interval_start,interval_end,resource\n"
+	const row = "2026-12-10 12:00:00 +0000 UTC,2026-12-10 12:59:59 +0000 UTC,node\n"
+	for name, contents := range map[string]string{
+		"missing header":  "",
+		"missing columns": "resource\n",
+		"partial row":     header + "partial\n",
+		"invalid start":   header + strings.Replace(row, "12:00:00", "invalid", 1),
+		"invalid end":     header + strings.Replace(row, "12:59:59", "invalid", 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			dirs := genDirCfg(t, t.TempDir())
+			p := &FilePackager{DirCfg: dirs, FilesAction: MoveFiles}
+			config := &metricscfgv1beta1.MetricsConfig{}
+			maxSize := int64(100)
+			config.Status.Packaging.MaxSize = &maxSize
+			for file, data := range map[string]string{
+				"cm-openshift-node-usage-202612.csv": header + row,
+				"cm-openshift-pod-usage-202612.csv":  contents,
+			} {
+				if err := os.WriteFile(filepath.Join(dirs.Reports.Path, file), []byte(data), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := p.PackageReports(config); err == nil {
+				t.Fatal("expected a malformed report error")
+			}
+			if files, err := dirs.Reports.GetFiles(); err != nil || len(files) != 2 {
+				t.Fatalf("expected both source reports to remain, got %v, %v", files, err)
+			}
+		})
+	}
+}

@@ -16,6 +16,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -330,6 +331,7 @@ func (p *FilePackager) getStartEnd(filePath string) error {
 	if err != nil {
 		return fmt.Errorf("getStartEnd: error opening file: %v", err)
 	}
+	defer csvFile.Close()
 	csvReader := csv.NewReader(csvFile)
 	csvHeader, err := csvReader.Read()
 	if err != nil {
@@ -349,14 +351,21 @@ func (p *FilePackager) getStartEnd(filePath string) error {
 		return fmt.Errorf("getStartEnd: error reading file: %v", err)
 	}
 	startInterval := firstLine[startIndex]
-	p.start, _ = time.Parse("2006-01-02 15:04:05.999999999 -0700 MST", startInterval)
+	start, err := time.Parse("2006-01-02 15:04:05.999999999 -0700 MST", startInterval)
+	if err != nil {
+		return fmt.Errorf("parse interval start: %w", err)
+	}
 	// need to grab the last line in the file to get the last interval end
 	lastLine, err := getLastRow(csvReader, firstLine)
 	if err != nil {
 		return fmt.Errorf("getStartEnd: getLastRow: %v", err)
 	}
 	endInterval := lastLine[endIndex]
-	p.end, _ = time.Parse("2006-01-02 15:04:05.999999999 -0700 MST", endInterval)
+	end, err := time.Parse("2006-01-02 15:04:05.999999999 -0700 MST", endInterval)
+	if err != nil {
+		return fmt.Errorf("parse interval end: %w", err)
+	}
+	p.start, p.end = start, end
 	return nil
 }
 
@@ -435,6 +444,61 @@ func (p *FilePackager) needSplit(fileList []os.FileInfo) bool {
 	return false
 }
 
+// A successful empty retry can leave a valid CSV header with no data.
+// Only EOF after the header means an empty report.
+func hasReportRows(path string) (bool, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer file.Close()
+	reader := csv.NewReader(file)
+	header, err := reader.Read()
+	if err != nil {
+		return false, err
+	}
+	if !slices.Contains(header, "interval_start") || !slices.Contains(header, "interval_end") {
+		return false, errors.New("missing report interval columns")
+	}
+	_, err = reader.Read()
+	if err == io.EOF {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// Inspect reports before moving any of them so a bad CSV cannot strand
+// earlier reports in staging. Prefer pod usage for the manifest range,
+// then node usage, then the first populated report (including ROS).
+func (p *FilePackager) inspectReports(entries []os.DirEntry) (map[string]bool, error) {
+	populated := make(map[string]bool)
+	var bounds string
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasSuffix(name, ".csv") {
+			continue
+		}
+		hasRows, err := hasReportRows(filepath.Join(p.DirCfg.Reports.Path, name))
+		if err != nil {
+			return nil, fmt.Errorf("read report %s: %w", name, err)
+		}
+		if !hasRows {
+			continue
+		}
+		populated[name] = true
+		if bounds == "" || strings.HasPrefix(name, "cm-openshift-pod-") ||
+			(strings.HasPrefix(name, "cm-openshift-node-") && !strings.HasPrefix(bounds, "cm-openshift-pod-")) {
+			bounds = name
+		}
+	}
+	if bounds != "" {
+		if err := p.getStartEnd(filepath.Join(p.DirCfg.Reports.Path, bounds)); err != nil {
+			return nil, fmt.Errorf("get report range for %s: %w", bounds, err)
+		}
+	}
+	return populated, nil
+}
+
 // moveOrCopyFiles moves files from reportsDirectory to stagingDirectory
 func (p *FilePackager) moveOrCopyFiles(cr *metricscfgv1beta1.MetricsConfig) ([]os.FileInfo, error) {
 	log := log.WithName("moveOrCopyFiles")
@@ -447,6 +511,11 @@ func (p *FilePackager) moveOrCopyFiles(cr *metricscfgv1beta1.MetricsConfig) ([]o
 	}
 	if len(fileList) <= 0 {
 		return nil, ErrNoReports
+	}
+
+	populated, err := p.inspectReports(fileList)
+	if err != nil {
+		return nil, err
 	}
 
 	// remove all files from staging directory
@@ -471,11 +540,17 @@ func (p *FilePackager) moveOrCopyFiles(cr *metricscfgv1beta1.MetricsConfig) ([]o
 			return nil, fmt.Errorf("moveOrCopyFiles: failed to copy/move files: %v", err)
 		}
 
+		if !populated[file.Name()] {
+			continue
+		}
 		newFile, err := os.Stat(to)
 		if err != nil {
 			return nil, fmt.Errorf("moveOrCopyFiles: failed to get new file stats: %v", err)
 		}
 		files = append(files, newFile)
+	}
+	if len(files) == 0 {
+		return nil, ErrNoReports
 	}
 	return files, nil
 }
@@ -534,6 +609,7 @@ func (p *FilePackager) TrimPackages(cr *metricscfgv1beta1.MetricsConfig) error {
 func (p *FilePackager) PackageReports(cr *metricscfgv1beta1.MetricsConfig) error {
 	log := log.WithName("PackageReports")
 	p.maxBytes = *cr.Status.Packaging.MaxSize * megaByte
+	p.start, p.end = time.Time{}, time.Time{}
 	p.uid = uuid.New().String()
 	p.createdTimestamp = strings.Replace(time.Now().Format(timestampFormat), ".", "_", 1)
 
@@ -548,17 +624,7 @@ func (p *FilePackager) PackageReports(cr *metricscfgv1beta1.MetricsConfig) error
 		log.Info("no payload to generate")
 		return nil
 	} else if err != nil {
-		return fmt.Errorf("PackageReports: %v", err)
-	}
-	// get the start and end dates from the report
-	log.Info("getting the start and end intervals for the manifest")
-	for _, file := range filesToPackage {
-		absPath := filepath.Join(p.DirCfg.Staging.Path, file.Name())
-		if strings.Contains(file.Name(), "cm-openshift-pod") || (p.start.IsZero() && strings.Contains(file.Name(), "ros-openshift")) {
-			if err := p.getStartEnd(absPath); err != nil {
-				return fmt.Errorf("PackageReports: %v", err)
-			}
-		}
+		return fmt.Errorf("PackageReports: %w", err)
 	}
 
 	// check if the files need to be split

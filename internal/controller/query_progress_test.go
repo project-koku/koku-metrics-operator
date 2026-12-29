@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	jsonpatch "github.com/evanphx/json-patch/v5"
 	promv1 "github.com/prometheus/client_golang/api/prometheus/v1"
 	"github.com/prometheus/common/model"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -56,7 +57,9 @@ func (w *progressWriter) Patch(_ context.Context, obj client.Object, patch clien
 
 func TestQueryProgressConflict(t *testing.T) {
 	before := &metricscfgv1beta1.MetricsConfig{ObjectMeta: metav1.ObjectMeta{Name: "test", ResourceVersion: "1"}}
+	before.Status.Reports.DataCollectionMessage = "previous query failed"
 	desired := before.DeepCopy()
+	desired.Status.Reports.DataCollectionMessage = ""
 	desired.Status.Prometheus.LastQuerySuccessTime = metav1.Now()
 	c := &progressClient{current: before.DeepCopy()}
 	c.current.ResourceVersion = "2"
@@ -68,14 +71,24 @@ func TestQueryProgressConflict(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		got := c.current.DeepCopy()
-		if err := json.Unmarshal(data, got); err != nil {
+		stored, err := json.Marshal(c.current)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Apply null deletions as the status subresource would.
+		merged, err := jsonpatch.MergePatch(stored, data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := &metricscfgv1beta1.MetricsConfig{}
+		if err := json.Unmarshal(merged, got); err != nil {
 			t.Fatal(err)
 		}
 		if got.ResourceVersion != c.current.ResourceVersion {
 			return apierrors.NewConflict(schema.GroupResource{Resource: "metricsconfigs"}, obj.Name, errors.New("stale version"))
 		}
-		if got.Status.Upload.LastUploadStatus != "202" || got.Status.Prometheus.LastQuerySuccessTime.IsZero() {
+		if got.Status.Upload.LastUploadStatus != "202" || got.Status.Reports.DataCollectionMessage != "" ||
+			got.Status.Prometheus.LastQuerySuccessTime.IsZero() {
 			t.Fatalf("unexpected status patch %s", data)
 		}
 		got.ResourceVersion = "3"

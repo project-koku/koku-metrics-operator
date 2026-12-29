@@ -42,6 +42,15 @@ func writeReport(dir, name string, template csvStruct, rows mappedCSVStruct) err
 	if err := os.Rename(tmp.Name(), path); err != nil {
 		return fmt.Errorf("replace report: %w", err)
 	}
+	// Persist the rename before the controller checkpoints this interval.
+	parent, err := os.Open(dir)
+	if err != nil {
+		return fmt.Errorf("open reports directory: %w", err)
+	}
+	defer parent.Close()
+	if err := parent.Sync(); err != nil {
+		return fmt.Errorf("sync reports directory: %w", err)
+	}
 	return nil
 }
 

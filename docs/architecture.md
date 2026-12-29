@@ -161,7 +161,7 @@ GenerateReports(cr *MetricsConfig, dirCfg *DirectoryConfig, collector *Prometheu
    - `cm-openshift-nvidia-gpu-usage-*.csv`
    - `ros-openshift-container-*.csv`
    - `ros-openshift-namespace-*.csv`
-4. Replace the interval in each CSV in `data/`. Cost reports use one-hour intervals and resource optimization reports use 15-minute intervals. The writer streams other intervals in order and renames a synced temporary file over the original. A retry replaces the entire interval even if values or the set of resources changed.
+4. Replace the interval in each CSV in `data/`. Cost reports use one-hour intervals and resource optimization reports use 15-minute intervals. The writer streams other intervals in order, renames a synced temporary file over the original, and syncs the containing directory. A retry replaces the entire interval even if values or the set of resources changed.
 5. After each completed hour, save `LastQuerySuccessTime` before packaging or upload. On a status conflict, the controller reads the current resource version and retries the patch. If saving fails, reconciliation stops and leaves the CSVs available for retry.
 
 ### 4. Storage Management
@@ -194,7 +194,9 @@ Manages local filesystem for reports.
 Compresses reports into tar.gz archives for upload.
 
 **FilePackager:**
-- Bundles multiple CSV files into single archive
+- Omits header-only CSVs after an empty retry. If every report is empty, packaging produces no archive.
+- Reads the manifest interval from a populated pod report, falling back to node usage and then the first populated report in the batch.
+- Bundles multiple CSV files into a single archive
 - Splits by size limit (default: 100MB)
 - Adds manifest with metadata (cluster ID, timestamps, file list)
 - Generates unique upload filenames
