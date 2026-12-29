@@ -136,7 +136,8 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-func TestGenerateReports(t *testing.T) {
+func newFixtureCollector(t *testing.T) *PrometheusCollector {
+	t.Helper()
 	mapResults := make(mappedMockPromResult)
 	queryList := []*querys{nodeQueries, namespaceQueries, podQueries, volQueries, vmQueries, costNvidiaGpuMemoryCapacityMIGQueries, costNvidiaGpuMemoryCapacityNonMIGQueries, costNvidiaGpuUtilizationQueries, costNvidiaGpuMaxSlicesQueries}
 	for _, q := range queryList {
@@ -162,13 +163,17 @@ func TestGenerateReports(t *testing.T) {
 	}
 
 	copyfakeTimeRange := fakeTimeRange
-	fakeCollector := &PrometheusCollector{
+	return &PrometheusCollector{
 		PromConn: mockPrometheusConnection{
 			mappedResults: &mapResults,
 			t:             t,
 		},
 		TimeSeries: &copyfakeTimeRange,
 	}
+}
+
+func TestGenerateReports(t *testing.T) {
+	fakeCollector := newFixtureCollector(t)
 	for range 2 {
 		if err := GenerateReports(fakeCR, fakeDirCfg, fakeCollector); err != nil {
 			t.Fatalf("Failed to generate reports: %v", err)
@@ -561,43 +566,46 @@ func TestGenerateReportsNoNodeData(t *testing.T) {
 }
 
 func TestGenerateReportsWriteErrors(t *testing.T) {
-	// use valid test data
-	mapResults := make(mappedMockPromResult)
-	queryList := []*querys{nodeQueries, namespaceQueries, podQueries, volQueries, vmQueries, costNvidiaGpuMemoryCapacityMIGQueries, costNvidiaGpuMemoryCapacityNonMIGQueries, costNvidiaGpuUtilizationQueries, costNvidiaGpuMaxSlicesQueries}
-	for _, q := range queryList {
-		for _, query := range *q {
-			res := &model.Matrix{}
-			Load(filepath.Join("test_files", "test_data", query.Name), res, t)
-			mapResults[query.QueryString] = &mockPromResult{value: *res}
+	t.Run("reports path is a file", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "reports")
+		if err := os.WriteFile(path, nil, 0600); err != nil {
+			t.Fatal(err)
 		}
-	}
+		dirs := &dirconfig.DirectoryConfig{Reports: dirconfig.Directory{Path: path}}
+		err := GenerateReports(fakeCR.DeepCopy(), dirs, newFixtureCollector(t))
+		if err == nil || !strings.Contains(err.Error(), "failed to write node report") {
+			t.Fatalf("expected failure on the first report, got %v", err)
+		}
+	})
 
-	copyfakeTimeRange := fakeTimeRange
-	fakeCollector := &PrometheusCollector{
-		PromConn: mockPrometheusConnection{
-			mappedResults: &mapResults,
-			t:             t,
-		},
-		TimeSeries: &copyfakeTimeRange,
-	}
-
-	// directory config with an invalid path
-	badDirCfg := &dirconfig.DirectoryConfig{
-		Parent:  dirconfig.Directory{Path: "."},
-		Reports: dirconfig.Directory{Path: "/nonexistent/path/that/should/fail"},
-	}
-
-	// should fail when trying to write reports
-	err := GenerateReports(fakeCR, badDirCfg, fakeCollector)
-	if err == nil {
-		t.Error("expected write error but got none")
-	}
-
-	// Due to the sequential nature of report generation, we expect to see
-	// the error from the first report that fails (node report)
-	expectedError := "failed to write node report"
-	if !strings.Contains(err.Error(), expectedError) {
-		t.Errorf("expected error containing %q, got: %v", expectedError, err)
+	// A damaged header must stop collection at that report, even when earlier
+	// files have already been written. Preserve both the error and the file.
+	for _, tc := range []struct{ prefix, report string }{
+		{nodeFilePrefix, "node"},
+		{podFilePrefix, "pod"},
+		{volFilePrefix, "storage"},
+		{vmFilePrefix, "cost vm"},
+		{namespaceFilePrefix, "cost namespace"},
+		{nvidiaGpuFilePrefix, "cost nvidia gpu"},
+		{rosContainerFilePrefix, "resource-optimization container"},
+		{rosNamespaceFilePrefix, "resource-optimization namespace"},
+	} {
+		t.Run(tc.report, func(t *testing.T) {
+			dir := t.TempDir()
+			dirs := &dirconfig.DirectoryConfig{Reports: dirconfig.Directory{Path: dir}}
+			path := filepath.Join(dir, tc.prefix+fakeTimeRange.Start.Format("200601")+".csv")
+			const damaged = `"unterminated header`
+			if err := os.WriteFile(path, []byte(damaged), 0600); err != nil {
+				t.Fatal(err)
+			}
+			err := GenerateReports(fakeCR.DeepCopy(), dirs, newFixtureCollector(t))
+			if !errors.Is(err, csv.ErrQuote) || !strings.Contains(err.Error(), "failed to write "+tc.report+" report") {
+				t.Fatalf("expected a wrapped CSV error for %s, got %v", tc.report, err)
+			}
+			if got, err := os.ReadFile(path); err != nil || string(got) != damaged {
+				t.Fatalf("original report changed: %q, %v", got, err)
+			}
+		})
 	}
 }
 

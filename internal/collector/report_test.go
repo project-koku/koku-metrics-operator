@@ -152,18 +152,59 @@ func TestFailedReplacementPreservesReport(t *testing.T) {
 	}
 }
 
-func TestWriteIntervalsPropagatesFlushFailure(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "pods.csv")
-	dst, err := os.Create(path)
-	if err != nil {
+func TestWriteIntervalsPropagatesWriteErrors(t *testing.T) {
+	// Large fields force a write before csv.Writer.Flush, including while
+	// copying an unaffected interval or inserting a replacement before it.
+	small := newPodRow(&fakeTimeRange)
+	large := small
+	large.PodLabels = strings.Repeat("x", 64*1024)
+	next := fakeTimeRange
+	next.Start, next.End = next.Start.Add(time.Hour), next.End.Add(time.Hour)
+	later := newPodRow(&next)
+	largeLater := later
+	largeLater.PodLabels = large.PodLabels
+
+	for _, tc := range []struct {
+		name               string
+		existing, incoming podRow
+	}{
+		{"flush buffered rows", small, small},
+		{"append new interval", small, largeLater},
+		{"insert before later interval", later, large},
+		{"copy earlier interval", large, later},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := writeReport(dir, "pods.csv", tc.existing, mappedCSVStruct{"pod": tc.existing}); err != nil {
+				t.Fatal(err)
+			}
+			dst, err := os.Create(filepath.Join(dir, "closed.tmp"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := dst.Close(); err != nil {
+				t.Fatal(err)
+			}
+			err = writeIntervals(dst, filepath.Join(dir, "pods.csv"), tc.incoming, mappedCSVStruct{"pod": tc.incoming})
+			if !errors.Is(err, os.ErrClosed) {
+				t.Fatalf("expected closed file error, got %v", err)
+			}
+		})
+	}
+}
+
+func TestRejectIncompatibleReportHeader(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "pods.csv")
+	const original = "previous,format\nold,row\n"
+	if err := os.WriteFile(path, []byte(original), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := dst.Close(); err != nil {
-		t.Fatal(err)
+	if err := writeReport(dir, "pods.csv", newPodRow(&fakeTimeRange), nil); err == nil || !strings.Contains(err.Error(), "unexpected report header") {
+		t.Fatalf("expected incompatible header error, got %v", err)
 	}
-	pod := newPodRow(&fakeTimeRange)
-	if err := writeIntervals(dst, path, pod, mappedCSVStruct{"pod": pod}); !errors.Is(err, os.ErrClosed) {
-		t.Fatalf("expected flush to a closed file to fail, got %v", err)
+	if got, err := os.ReadFile(path); err != nil || string(got) != original {
+		t.Fatalf("original report changed: %q, %v", got, err)
 	}
 }
 

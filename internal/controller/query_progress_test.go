@@ -35,7 +35,10 @@ type progressClient struct {
 	writer  progressWriter
 }
 
-func (c *progressClient) Get(_ context.Context, _ client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
+func (c *progressClient) Get(_ context.Context, key client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
+	if c.current == nil {
+		return apierrors.NewNotFound(schema.GroupResource{Resource: "metricsconfigs"}, key.Name)
+	}
 	c.current.DeepCopyInto(obj.(*metricscfgv1beta1.MetricsConfig))
 	return nil
 }
@@ -85,6 +88,40 @@ func TestQueryProgressConflict(t *testing.T) {
 	}
 	if desired.ResourceVersion != "3" || desired.Status.Upload.LastUploadStatus != "" {
 		t.Fatal("only the new resource version should be copied into the local status baseline")
+	}
+}
+
+func TestQueryProgressConflictStopsStaleWrites(t *testing.T) {
+	before := &metricscfgv1beta1.MetricsConfig{ObjectMeta: metav1.ObjectMeta{Name: "test", ResourceVersion: "1"}}
+	desired := before.DeepCopy()
+	desired.Status.Prometheus.LastQuerySuccessTime = metav1.Now()
+	newer := before.DeepCopy()
+	newer.ResourceVersion = "2"
+	newer.Status.Prometheus.LastQuerySuccessTime = metav1.NewTime(desired.Status.Prometheus.LastQuerySuccessTime.Add(time.Hour))
+
+	for _, tc := range []struct {
+		name    string
+		current *metricscfgv1beta1.MetricsConfig
+	}{
+		{"another reconcile saved a later hour", newer},
+		{"resource was deleted", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &progressClient{current: tc.current}
+			attempts := 0
+			c.writer.patch = func(obj *metricscfgv1beta1.MetricsConfig, _ client.Patch) error {
+				attempts++
+				return apierrors.NewConflict(schema.GroupResource{Resource: "metricsconfigs"}, obj.Name, errors.New("stale version"))
+			}
+			r := &MetricsConfigReconciler{Client: c, apiReader: c}
+			err := r.saveStatus(t.Context(), before, desired)
+			if err == nil || apierrors.IsConflict(err) || attempts != 1 {
+				t.Fatalf("expected to stop after the first conflict, got %d attempts, %v", attempts, err)
+			}
+			if tc.current == nil && !apierrors.IsNotFound(err) {
+				t.Fatalf("expected deletion to propagate, got %v", err)
+			}
+		})
 	}
 }
 
